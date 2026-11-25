@@ -1,0 +1,7 @@
+<idea-plugin>
+    <id>dev.pairsync</id>
+    <name>PairSync</name>
+    <vendor>SeriousMessNL</vendor>
+    <description>Free, open-source, real-time collaborative coding for JetBrains IDEs.</description>
+    <depends>com.intellij.modules.platform</depends>
+</idea-plugin>

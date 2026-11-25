@@ -1,22 +1,11 @@
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.4.21" apply false
+    id("org.jetbrains.intellij.platform") version "2.20.1" apply false
 }
-
-group = "dev.pairsync"
-version = "1.0-SNAPSHOT"
-
-repositories {
-    mavenCentral()
-}
-
-dependencies {
-    testImplementation(kotlin("test"))
-}
-
-kotlin {
-    jvmToolchain(21)
-}
-
-tasks.test {
-    useJUnitPlatform()
+allprojects {
+    group = "dev.pairsync"
+    version = "0.1.0-SNAPSHOT"
+    repositories {
+        mavenCentral()
+    }
 }
