@@ -1,7 +1,18 @@
 <idea-plugin>
+    <idea-version since-build="263"/>
+    <version>0.1.0-SNAPSHOT</version>
     <id>dev.pairsync</id>
     <name>PairSync</name>
     <vendor>SeriousMessNL</vendor>
     <description>Free, open-source, real-time collaborative coding for JetBrains IDEs.</description>
     <depends>com.intellij.modules.platform</depends>
+    <actions>
+        <action class="dev.pairsync.plugin.actions.PairSyncAction" id="PairSync.ShowInfo" text="PairSync"
+        description="Show PairSync information">
+        <add-to-group group-id="ToolsMenu" anchor="last"/>
+    </action>
+</actions>
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow factoryClass="dev.pairsync.plugin.ui.PairSyncToolWindowFactory" id="PairSync" anchor="right"></toolWindow>
+    </extensions>
 </idea-plugin>
