@@ -1,4 +1,4 @@
-@file:UseSerializers(SessionIdSerializer::class, DocumentIdSerializer::class)
+@file:UseSerializers(SessionIdSerializer::class, DocumentIdSerializer::class, WireIntSerializer::class)
 
 package dev.pairsync.protocol
 
@@ -22,7 +22,14 @@ data class DocumentSnapshot(
     val sessionId: SessionId,
     val documentId: DocumentId,
     val payload: BinaryPayload,
-) : CorrelatedMessage
+    val baseRevision: Int? = null,
+    val updates: List<BinaryPayload> = emptyList(),
+) : CorrelatedMessage {
+    init {
+        require(baseRevision != null || updates.isEmpty())
+        require(baseRevision == null || baseRevision in 0..(Int.MAX_VALUE - updates.size))
+    }
+}
 
 @Serializable
 @SerialName("publish_document_snapshot")
@@ -30,7 +37,10 @@ data class PublishDocumentSnapshot(
     val sessionId: SessionId,
     val documentId: DocumentId,
     val payload: BinaryPayload,
-) : CorrelatedMessage
+    val expectedRevision: Int? = null,
+) : CorrelatedMessage {
+    init { require(expectedRevision == null || expectedRevision >= 0) }
+}
 
 @Serializable
 @SerialName("sync_payload")
@@ -38,8 +48,17 @@ data class SyncPayload(
     val sessionId: SessionId,
     val documentId: DocumentId,
     val payload: BinaryPayload,
-) : CorrelatedMessage
+    val revision: Int? = null,
+) : CorrelatedMessage {
+    init { require(revision == null || revision > 0) }
+}
 
 @Serializable
 @SerialName("sync_acknowledgement")
-data class SyncAcknowledgement(val sessionId: SessionId, val documentId: DocumentId) : CorrelatedMessage
+data class SyncAcknowledgement(
+    val sessionId: SessionId,
+    val documentId: DocumentId,
+    val revision: Int? = null,
+) : CorrelatedMessage {
+    init { require(revision == null || revision >= 0) }
+}

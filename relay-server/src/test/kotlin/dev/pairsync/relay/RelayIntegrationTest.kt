@@ -29,7 +29,7 @@ class RelayIntegrationTest {
     @Test
     fun handshakeAndHeartbeatPingSucceed() = scenario {
         val client = connect("Alex")
-        assertEquals(TransportState.Connected(ProtocolVersion.CURRENT), client.state.value)
+        assertEquals(TransportState.Connected(2), client.state.value)
         assertEquals(Pong, client.request(Ping).message)
     }
 
@@ -46,7 +46,7 @@ class RelayIntegrationTest {
             val reply = socket.envelope()
             assertEquals(id, reply.requestId)
             val error = assertIs<ProtocolError>(reply.message)
-            assertEquals(listOf(2), error.supportedVersions)
+            assertEquals(listOf(2, 3), error.supportedVersions)
         }
     }
 
@@ -464,7 +464,8 @@ class RelayIntegrationTest {
     }
 
     private suspend fun DefaultWebSocketSession.transmit(message: ProtocolMessage, id: RequestId? = null) {
-        send(Frame.Text(ProtocolCodec.encode(ProtocolEnvelope(message, id))))
+        val version = if (message is ClientHandshake || message is ServerHandshake) ProtocolVersion.BOOTSTRAP else 2
+        send(Frame.Text(ProtocolCodec.encode(ProtocolEnvelope(message, id, version))))
     }
 
     private suspend fun DefaultWebSocketSession.envelope(): ProtocolEnvelope =

@@ -19,11 +19,12 @@ data class RelayConfig(
     val heartbeatInterval: Duration = 15.seconds,
     val ioTimeout: Duration = 5.seconds,
     val shutdownTimeout: Duration = 2.seconds,
+    val maxUpdatesPerDocument: Int = 256,
 ) {
     init {
         require(host.isNotBlank() && port in 0..65535)
         require(listOf(
-            maxConnections, maxSessions, maxParticipantsPerSession, maxDocumentsPerSession,
+            maxConnections, maxSessions, maxParticipantsPerSession, maxDocumentsPerSession, maxUpdatesPerDocument,
             maxRetainedSnapshotBytes, maxMessageBytes, queueCapacity, maxPendingSyncAcks,
         ).all { it > 0 })
         require(listOf(handshakeTimeout, heartbeatInterval, ioTimeout, shutdownTimeout)
@@ -42,6 +43,7 @@ data class RelayConfig(
                 maxSessions = number("PAIRSYNC_MAX_SESSIONS", defaults.maxSessions),
                 maxParticipantsPerSession = number("PAIRSYNC_MAX_PARTICIPANTS", defaults.maxParticipantsPerSession),
                 maxDocumentsPerSession = number("PAIRSYNC_MAX_DOCUMENTS", defaults.maxDocumentsPerSession),
+                maxUpdatesPerDocument = number("PAIRSYNC_MAX_UPDATES", defaults.maxUpdatesPerDocument),
                 maxRetainedSnapshotBytes = number("PAIRSYNC_MAX_SNAPSHOT_BYTES", defaults.maxRetainedSnapshotBytes),
                 maxMessageBytes = number("PAIRSYNC_MAX_MESSAGE_BYTES", defaults.maxMessageBytes),
                 queueCapacity = number("PAIRSYNC_QUEUE_CAPACITY", defaults.queueCapacity),

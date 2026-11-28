@@ -26,7 +26,13 @@ Stop the relay with Ctrl+C. Its shutdown hook closes active sockets. To choose a
 
 ## Two-client demo
 
-Leave the relay running and open a second PowerShell terminal at the repository root.
+For collaborative source editing, run the following from the repository root. The command starts a loopback relay on an ephemeral port, creates two independent clients, checks both edits and closes the relay. The [editing guide](../sync-crdt/README.md) includes the expected output.
+
+```powershell
+.\gradlew.bat :test-support:collaborativeDemo
+```
+
+For the v2 chat and session demo, leave a standalone relay running and open a second PowerShell terminal at the repository root.
 
 ```powershell
 .\relay-server\demo.ps1
@@ -48,7 +54,8 @@ Set environment variables before starting the relay. `RelayConfig` exposes the s
 | `PAIRSYNC_MAX_SESSIONS` | `8` | Live sessions |
 | `PAIRSYNC_MAX_PARTICIPANTS` | `8` | Participants per session, including the host |
 | `PAIRSYNC_MAX_DOCUMENTS` | `16` | Published documents per session |
-| `PAIRSYNC_MAX_SNAPSHOT_BYTES` | `8388608` | Total retained snapshot bytes before Base64 encoding |
+| `PAIRSYNC_MAX_SNAPSHOT_BYTES` | `8388608` | Combined bytes of all retained checkpoints and update tails before Base64 encoding |
+| `PAIRSYNC_MAX_UPDATES` | `256` | Maximum v3 updates per document since its last checkpoint |
 | `PAIRSYNC_MAX_MESSAGE_BYTES` | `262144` | UTF-8 bytes per incoming or outgoing protocol message |
 | `PAIRSYNC_QUEUE_CAPACITY` | `16` | Relay outbound queue and Ktor frame queue capacities per connection |
 | `PAIRSYNC_MAX_PENDING_SYNC_ACKS` | `32` | Outstanding forwarded updates per recipient |
@@ -62,8 +69,9 @@ Set environment variables before starting the relay. `RelayConfig` exposes the s
 - The client sends a protocol handshake after upgrade and checks the selected version. Client protocol pings and relay WebSocket control pings detect stalled connections. The transport correlates requests by UUID and expected reply scope. Cancellation or expiry stops the caller from waiting. A command already sent can still take effect.
 - The relay assigns a participant ID to each connection. A connection can own or join one session at a time. The host receives a session ID and a 256-bit random bearer invitation. The invitation can be reused until the session ends.
 - Guest departure removes the membership and its document subscriptions, then emits `participant_left`. A participant can update their own display name, which emits `participant_updated`. Host leave or disconnection ends the session, releases its snapshots and invitation, and emits `session_ended` to guests. The guests remain connected and can create or join another session.
-- The host publishes an opaque snapshot before anyone subscribes to a document. Subscribing returns that snapshot and enables presence and sync traffic for the subscriber. Presence and sync reach subscribed peers in the same session. Chat reaches all current members of the session, including its sender.
-- Sync acknowledgements confirm relay processing of the submission. A forwarded update uses a separate request ID, and the client transport acknowledges it when queued for the application. Acknowledgements provide no guarantee of editor application or persistence. The relay retains the latest snapshot supplied by the host and no replay history. A host must refresh the snapshot if late subscribers need a newer baseline.
+- The host's negotiated protocol version sets the room version. The host publishes an opaque baseline before anyone can subscribe. Subscription enables presence and document traffic within the room. Chat reaches all current members, including its sender.
+- In v3 a document starts at revision zero. The relay retains the checkpoint and every accepted incremental update after it. Subscription captures both and registers the socket under one lock. Subsequent increments reach every subscriber, including the submitter. The host can checkpoint the accepted history using a revision compare-and-set. An update that would make the next subscription exceed the frame, count or retained-byte limit receives `resource_limit`. V2 rooms retain only the latest host snapshot.
+- A submission acknowledgement confirms relay acceptance. Each forwarded update has a fresh delivery request ID. The receiving transport acknowledges it when queued for the application. Neither acknowledgement establishes persistence or successful editor application.
 - Each socket has one ordered writer. Bounded queues apply backpressure to clients, and the relay disconnects recipients that exceed their outbound or unacknowledged-update limits. An application consuming a connection's incoming flow should use a single collector and call `close()` when finished.
 
 ## Dependencies and security
@@ -72,4 +80,4 @@ The transport API uses Kotlin coroutines 1.11.0 and protocol types. Ktor 3.6.2 w
 
 Handshake identities and display names are client claims. Membership is authorized on the server against the connection, and the relay assigns chat authors and timestamps. Invalid directions, malformed envelopes, and unsupported versions are rejected. The relay emits no logs containing message contents or invitation tokens.
 
-The development endpoint uses cleartext WebSockets. Public operation requires TLS, authenticated identities, an explicit authorization and invitation policy, origin validation for browser clients, and admission and rate limiting before WebSocket upgrade. The configured connection cap applies after upgrade. Session state is in memory, and the relay has no reconnect or resume protocol, persistence, document replay, CRDT engine, or editor integration.
+The development endpoint uses cleartext WebSockets. Public operation requires TLS, authenticated identities, an explicit authorization and invitation policy, origin validation for browser clients, and admission and rate limiting before WebSocket upgrade. The configured connection cap applies after upgrade. Replay lasts for the lifetime of the room. Host departure or relay restart discards the room. The relay trusts the host to supply a valid checkpoint and forwards subscriber bytes without interpreting CRDT operations. Clients validate their histories and surface recovery failures.

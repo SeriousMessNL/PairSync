@@ -236,8 +236,9 @@ private class WebSocketConnection(
             when (val message = envelope.message) {
                 Ping -> enqueue(ProtocolEnvelope(Pong, id, version))
                 is SyncPayload -> {
+                    if (version == 3 && message.revision == null) invalidMessage()
                     publish(envelope)
-                    enqueue(ProtocolEnvelope(SyncAcknowledgement(message.sessionId, message.documentId), id, version))
+                    enqueue(ProtocolEnvelope(SyncAcknowledgement(message.sessionId, message.documentId, message.revision), id, version))
                 }
                 is ProtocolError -> {
                     if (id == null) publish(envelope)

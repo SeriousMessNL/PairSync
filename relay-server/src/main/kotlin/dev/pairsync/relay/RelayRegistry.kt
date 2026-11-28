@@ -16,7 +16,7 @@ internal class RelayPeer(capacity: Int) {
     var version: Int? = null
     var sessionId: SessionId? = null
     val subscriptions = mutableSetOf<DocumentId>()
-    val pendingSyncAcks = mutableMapOf<RequestId, DocumentId>()
+    val pendingSyncAcks = mutableMapOf<RequestId, SyncAcknowledgement>()
 
     @Volatile
     var closing: CloseReason? = null
@@ -35,8 +35,29 @@ internal data class RelayCounts(val connections: Int, val sessions: Int, val sna
 
 /** Registry transitions and queue insertions share one lock, so peers see events in state order. */
 internal class RelayRegistry(private val config: RelayConfig) {
-    private class Room(var session: Session, val invitation: InvitationToken, val peers: MutableSet<RelayPeer>) {
-        val snapshots = mutableMapOf<DocumentId, BinaryPayload>()
+    private class Room(
+        var session: Session, val invitation: InvitationToken, val peers: MutableSet<RelayPeer>, val version: Int,
+    ) {
+        val snapshots = mutableMapOf<DocumentId, RetainedDocument>()
+    }
+
+    private class RetainedDocument(val base: BinaryPayload, val baseRevision: Int, val baseFrameBytes: Int) {
+        val updates = mutableListOf<BinaryPayload>()
+        var bytes = base.byteSize.toLong()
+        var replayFrameBytes = baseFrameBytes.toLong()
+        val revision get() = baseRevision + updates.size
+
+        fun append(update: BinaryPayload, maxCount: Int, maxFrameBytes: Int): Boolean {
+            // JSON array delimiters, quotes and standard padded Base64. UUID widths are fixed.
+            val addition = (update.byteSize.toLong() + 2) / 3 * 4 + 3 + if (updates.isEmpty()) 12 else 0
+            if (revision == Int.MAX_VALUE || updates.size >= maxCount || replayFrameBytes + addition > maxFrameBytes) {
+                return false
+            }
+            updates.add(update)
+            replayFrameBytes += addition
+            bytes += update.byteSize
+            return true
+        }
     }
 
     private val connections = mutableSetOf<RelayPeer>()
@@ -110,12 +131,12 @@ internal class RelayRegistry(private val config: RelayConfig) {
             is DocumentSubscribe -> inRoom(peer, message.sessionId, id) { subscribe(peer, it, message, checkNotNull(id)) }
             is DocumentUnsubscribe -> inRoom(peer, message.sessionId, id) {
                 peer.subscriptions.remove(message.documentId)
-                peer.pendingSyncAcks.values.removeAll { doc -> doc == message.documentId }
+                peer.pendingSyncAcks.values.removeAll { it.documentId == message.documentId }
                 send(peer, CommandAcknowledgement(message.sessionId), id)
             }
             is SyncPayload -> inRoom(peer, message.sessionId, id) { sync(peer, it, message, checkNotNull(id)) }
             is SyncAcknowledgement -> inRoom(peer, message.sessionId, id) {
-                if (peer.pendingSyncAcks[id] == message.documentId) peer.pendingSyncAcks.remove(id)
+                if (peer.pendingSyncAcks[id] == message) peer.pendingSyncAcks.remove(id)
             }
             is CursorUpdate -> inRoom(peer, message.sessionId, null) {
                 presence(peer, it, message.documentId, CursorUpdated(
@@ -156,7 +177,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
         val session = Session(SessionId.generate(), message.project.id, host.id, mapOf(host.id to host))
         val token = InvitationToken(Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes)))
         if (send(peer, CreateSessionResponse(session, host.id, token), id)) {
-            rooms[session.id] = Room(session, token, mutableSetOf(peer))
+            rooms[session.id] = Room(session, token, mutableSetOf(peer), checkNotNull(peer.version))
             peer.sessionId = session.id
         } else if (peer.closing == null) reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
     }
@@ -168,6 +189,10 @@ internal class RelayRegistry(private val config: RelayConfig) {
                 room.invitation.value.encodeToByteArray(), message.invitationToken.value.encodeToByteArray(),
             )
         ) return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
+        if (room.version != peer.version) {
+            send(peer, ProtocolError(ProtocolErrorCode.UNSUPPORTED_VERSION, "Session version differs", listOf(room.version)), id)
+            return
+        }
         if (room.peers.size >= config.maxParticipantsPerSession) return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
 
         val guest = participant(peer)
@@ -189,7 +214,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
         room.peers.remove(peer)
         if (room.session.isHost(peer.participantId)) {
             rooms.remove(sessionId)
-            retainedBytes -= room.snapshots.values.sumOf { it.byteSize.toLong() }
+            retainedBytes -= room.snapshots.values.sumOf { it.bytes }
             broadcast(room, SessionEnded(sessionId))
             room.peers.forEach(::clearMembership)
         } else {
@@ -224,35 +249,60 @@ internal class RelayRegistry(private val config: RelayConfig) {
     private fun publishSnapshot(peer: RelayPeer, room: Room, message: PublishDocumentSnapshot, id: RequestId) {
         if (!room.session.isHost(peer.participantId)) return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
         val old = room.snapshots[message.documentId]
-        val total = retainedBytes - (old?.byteSize ?: 0) + message.payload.byteSize
+        if (room.version >= 3 && old?.revision != message.expectedRevision) {
+            return reject(peer, id, ProtocolErrorCode.REVISION_CONFLICT)
+        }
+        val total = retainedBytes - (old?.bytes ?: 0) + message.payload.byteSize
         if (total > config.maxRetainedSnapshotBytes ||
             (old == null && room.snapshots.size >= config.maxDocumentsPerSession)
         ) return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
-        room.snapshots[message.documentId] = message.payload
+        val revision = old?.revision ?: 0
+        val wireRevision = revision.takeIf { room.version >= 3 }
+        val base = DocumentSnapshot(message.sessionId, message.documentId, message.payload, wireRevision)
+        val frameBytes = encode(base, id, room.version)?.size ?: return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
+        room.snapshots[message.documentId] = RetainedDocument(message.payload, revision, frameBytes)
         retainedBytes = total
-        send(peer, SyncAcknowledgement(message.sessionId, message.documentId), id)
+        send(peer, SyncAcknowledgement(message.sessionId, message.documentId, wireRevision), id)
     }
 
     private fun subscribe(peer: RelayPeer, room: Room, message: DocumentSubscribe, id: RequestId) {
         val snapshot = room.snapshots[message.documentId]
             ?: return reject(peer, id, ProtocolErrorCode.DOCUMENT_NOT_FOUND)
-        if (send(peer, DocumentSnapshot(message.sessionId, message.documentId, snapshot), id)) {
+        val reply = DocumentSnapshot(message.sessionId, message.documentId, snapshot.base,
+            snapshot.baseRevision.takeIf { room.version >= 3 }, snapshot.updates)
+        if (send(peer, reply, id)) {
             peer.subscriptions.add(message.documentId)
         } else if (peer.closing == null) reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
     }
 
     private fun sync(peer: RelayPeer, room: Room, message: SyncPayload, id: RequestId) {
         if (message.documentId !in peer.subscriptions) return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
+        if (message.revision != null) return reject(peer, id, ProtocolErrorCode.INVALID_REQUEST)
+        var forwarded = message
+        if (room.version >= 3) {
+            val document = room.snapshots.getValue(message.documentId)
+            if (document.revision == Int.MAX_VALUE || retainedBytes + message.payload.byteSize > config.maxRetainedSnapshotBytes) {
+                return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
+            }
+            forwarded = message.copy(revision = document.revision + 1)
+            if (encode(forwarded, id, room.version) == null ||
+                !document.append(message.payload, config.maxUpdatesPerDocument, config.maxMessageBytes)
+            ) return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
+            retainedBytes += message.payload.byteSize
+        }
         for (recipient in room.peers) {
-            if (recipient == peer || recipient.closing != null || message.documentId !in recipient.subscriptions) continue
+            if ((room.version == 2 && recipient == peer) || recipient.closing != null ||
+                message.documentId !in recipient.subscriptions) continue
             if (recipient.pendingSyncAcks.size >= config.maxPendingSyncAcks) {
                 recipient.finish(CloseReason.Codes.VIOLATED_POLICY, "Sync acknowledgement limit")
                 continue
             }
             val forwardId = RequestId.generate()
-            if (send(recipient, message, forwardId)) recipient.pendingSyncAcks[forwardId] = message.documentId
+            if (send(recipient, forwarded, forwardId)) {
+                recipient.pendingSyncAcks[forwardId] = SyncAcknowledgement(message.sessionId, message.documentId, forwarded.revision)
+            }
         }
-        send(peer, SyncAcknowledgement(message.sessionId, message.documentId), id)
+        send(peer, SyncAcknowledgement(message.sessionId, message.documentId, forwarded.revision), id)
     }
 
     private fun presence(peer: RelayPeer, room: Room, documentId: DocumentId, message: ProtocolMessage) {
@@ -274,8 +324,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
     private fun broadcast(
         room: Room, message: ProtocolMessage, except: RelayPeer? = null, documentId: DocumentId? = null,
     ): Boolean {
-        // Every member negotiated the current application version. Encode once for the fan-out.
-        val bytes = encode(message, null, ProtocolVersion.CURRENT) ?: return false
+        val bytes = encode(message, null, room.version) ?: return false
         for (recipient in room.peers) {
             if (recipient != except && (documentId == null || documentId in recipient.subscriptions)) offer(recipient, bytes)
         }

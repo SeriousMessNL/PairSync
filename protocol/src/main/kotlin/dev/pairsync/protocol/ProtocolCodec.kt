@@ -48,6 +48,7 @@ object ProtocolCodec {
         val message = when (val original = envelope.message) {
             is ClientHandshake -> original.copy(supportedVersions = original.supportedVersions.toList())
             is ProtocolError -> original.copy(supportedVersions = original.supportedVersions?.toList())
+            is DocumentSnapshot -> original.copy(updates = original.updates.toList())
             is ServerHandshake -> {
                 require(original.selectedVersion in ProtocolVersion.supportedVersions) { "Unsupported selected version" }
                 original
@@ -83,6 +84,14 @@ object ProtocolCodec {
                 throw unsupportedVersion(requestId)
             }
             require(envelope.keys.all { it in envelopeFields })
+            if (version == 2) {
+                // The v2 schema also rejects the new member names when explicitly null or empty.
+                when (type.content) {
+                    "document_snapshot" -> require("baseRevision" !in payload && "updates" !in payload)
+                    "publish_document_snapshot" -> require("expectedRevision" !in payload)
+                    "sync_payload", "sync_acknowledgement" -> require("revision" !in payload)
+                }
+            }
             val message = json.decodeFromJsonElement(messageSerializer, JsonArray(listOf(type, payload)))
             if (message is ServerHandshake && message.selectedVersion !in ProtocolVersion.supportedVersions) {
                 throw unsupportedVersion(requestId)

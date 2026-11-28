@@ -1,5 +1,6 @@
 package dev.pairsync.protocol
 
+import java.util.Collections
 import java.util.UUID
 import kotlinx.serialization.Serializable
 
@@ -18,8 +19,8 @@ value class RequestId(val value: UUID) {
 
 object ProtocolVersion {
     const val BOOTSTRAP = 1
-    const val CURRENT = 2
-    val supportedVersions: Set<Int> = setOf(CURRENT)
+    const val CURRENT = 3
+    val supportedVersions: Set<Int> = Collections.unmodifiableSet(linkedSetOf(2, CURRENT))
 
     fun negotiate(peerVersions: Iterable<Int>): Int? =
         peerVersions.asSequence().filter { it in supportedVersions }.maxOrNull()
@@ -36,6 +37,20 @@ data class ProtocolEnvelope(
 ) {
     init {
         require(version > 0) { "version must be positive" }
+        if (version == 2) {
+            require(when (message) {
+                is DocumentSnapshot -> message.baseRevision == null && message.updates.isEmpty()
+                is PublishDocumentSnapshot -> message.expectedRevision == null
+                is SyncPayload -> message.revision == null
+                is SyncAcknowledgement -> message.revision == null
+                is ProtocolError -> message.code != ProtocolErrorCode.REVISION_CONFLICT
+                else -> true
+            }) { "Revisioned document synchronization requires protocol v3" }
+        }
+        if (version == 3) {
+            require(message !is DocumentSnapshot || message.baseRevision != null) { "Snapshot requires a base revision" }
+            require(message !is SyncAcknowledgement || message.revision != null) { "Acknowledgement requires a revision" }
+        }
         if (message is ClientHandshake || message is ServerHandshake) {
             require(version == ProtocolVersion.BOOTSTRAP) { "handshakes use the bootstrap version" }
         }

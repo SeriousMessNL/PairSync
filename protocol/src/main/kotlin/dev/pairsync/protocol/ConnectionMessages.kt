@@ -50,6 +50,7 @@ enum class ProtocolErrorCode {
     @SerialName("document_not_found") DOCUMENT_NOT_FOUND,
     @SerialName("internal_error") INTERNAL_ERROR,
     @SerialName("resource_limit") RESOURCE_LIMIT,
+    @SerialName("revision_conflict") REVISION_CONFLICT,
 }
 
 @Serializable

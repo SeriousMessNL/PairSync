@@ -1,4 +1,4 @@
-# PairSync wire protocol v2
+# PairSync wire protocol v3
 
 The protocol uses one UTF-8 JSON object per message. A transport defines framing and message size limits. In Kotlin, use `ProtocolCodec.encode` and `ProtocolCodec.decode` with `ProtocolEnvelope`.
 
@@ -6,7 +6,7 @@ The protocol uses one UTF-8 JSON object per message. A transport defines framing
 
 | Field | Wire value |
 | --- | --- |
-| `version` | Required positive 32-bit JSON integer. Bootstrap messages use `1`, and negotiated traffic uses `2`. |
+| `version` | Required positive 32-bit JSON integer. Bootstrap messages use `1`. Negotiated traffic uses `2` or `3`. |
 | `type` | Required case-sensitive message name from the table below. |
 | `requestId` | UUID string. The message table specifies when it is required, optional, or forbidden. Omit it when absent. |
 | `payload` | Required object containing the message fields. Use `{}` for messages without fields. |
@@ -17,7 +17,7 @@ A requester generates a fresh request ID. Its direct response or error echoes th
 
 The client sends `client_handshake` using the bootstrap envelope and offers a nonempty list of distinct positive versions. The server selects the highest common version via `ProtocolVersion.negotiate` and returns it in `server_handshake` using the bootstrap envelope and the original request ID. The client verifies that the selection was offered, then both peers use the selected version. On no overlap, the server sends a correlated `unsupported_version` error in the bootstrap envelope, with its own supported versions, and the connection remains unnegotiated.
 
-The relay supports v2 application traffic. V2 adds mandatory invitation tokens and acknowledgement and session lifecycle messages. A v1-only peer receives an unsupported-version error during negotiation. The bootstrap envelope remains available for both handshakes and pre-negotiation errors.
+V2 introduced invitations and the session lifecycle. V3 adds revisioned document replay. The host's negotiated version applies to the entire room. A peer with a valid invitation and a different version receives `unsupported_version` with the room's version. Both versions retain their own document schemas. A v1-only peer receives an unsupported-version error during the bootstrap exchange.
 
 ## Messages
 
@@ -43,10 +43,10 @@ C means client and S means server. Fields are required unless marked optional. T
 | `command_acknowledgement` | S → C | Echo | `sessionId` |
 | `document_subscribe` | C → S | Required | `sessionId`, `documentId` |
 | `document_unsubscribe` | C → S | Required | `sessionId`, `documentId` |
-| `document_snapshot` | S → C | Echo | `sessionId`, `documentId`, `payload` (binary) |
-| `publish_document_snapshot` | C → S | Required | `sessionId`, `documentId`, `payload` (binary) |
-| `sync_payload` | Either | Required | `sessionId`, `documentId`, `payload` (binary) |
-| `sync_acknowledgement` | Either | Echo | `sessionId`, `documentId` from the acknowledged sync message |
+| `document_snapshot` | S → C | Echo | `sessionId`, `documentId`, `payload` (binary). V3 requires `baseRevision` and permits an ordered `updates` array of binary values. |
+| `publish_document_snapshot` | C → S | Required | `sessionId`, `documentId`, `payload` (binary). V3 permits `expectedRevision` for host checkpoint replacement. |
+| `sync_payload` | Either | Required | `sessionId`, `documentId`, `payload` (binary). V3 delivery from the relay requires `revision`. Clients omit it on submission. |
+| `sync_acknowledgement` | Either | Echo | `sessionId`, `documentId`. V3 requires the accepted or delivered `revision`. |
 | `cursor_update` | C → S | Forbidden | `sessionId`, `documentId`, `position` |
 | `cursor_updated` | S → C | Forbidden | `sessionId`, `documentId`, `participantId`, `position` |
 | `selection_update` | C → S | Forbidden | `sessionId`, `documentId`, `selection` (range or null) |
@@ -55,6 +55,16 @@ C means client and S means server. Fields are required unless marked optional. T
 | `chat_broadcast` | S → C | Forbidden | `sessionId`, `message` (chat message) |
 
 `command_acknowledgement` answers `leave_session`, `document_unsubscribe`, `update_participant`, and `chat_submit`. `document_snapshot` answers `document_subscribe`. `sync_acknowledgement` answers `publish_document_snapshot` and `sync_payload`. An acknowledgement is scoped to that exchange. A relay that forwards an update starts a separate exchange with its own request ID.
+
+## V3 document history
+
+1. The host publishes a new baseline with `expectedRevision` omitted. The relay accepts this only once per document ID and acknowledges revision zero. A joining client subscribes to this history.
+2. The relay captures the current checkpoint and its complete ordered tail and installs the subscription in one registry operation. Tail entry zero belongs to `baseRevision + 1`. An omitted `updates` means an empty tail. The next live frame has revision `baseRevision + updates.size + 1`.
+3. Each accepted update increments the per-document relay revision by one. Every subscriber, including the sender, receives the same revision under its own delivery request ID. The submitter also receives a correlated acknowledgement. Relay revisions order delivery. CRDT change hashes identify duplicate edits and causal dependencies.
+4. To checkpoint, the host rebuilds exactly the accepted history through revision `r` and publishes it with `expectedRevision = r`. The relay atomically replaces the checkpoint and releases its tail if `r` is still current. A stale checkpoint or repeat initialization receives `revision_conflict`. Recovery is another subscription to the same document.
+5. Revisions are nonnegative 32-bit JSON integers. Incremental updates start at one. A full tail, byte budget, frame size limit or exhausted revision counter yields `resource_limit` before accepting a new update. All previously accepted data remains replayable. V2 retains its original host-snapshot and peer-forwarding behavior.
+
+The relay treats both checkpoint and update bytes as opaque. V3 PairSync editing clients use the binary profile in the [CRDT implementation notes](../sync-crdt/README.md).
 
 ## Payload conventions
 
@@ -80,7 +90,7 @@ C means client and S means server. Fields are required unless marked optional. T
 
 Duplicate object member names cause a `malformed_message` error before a request ID is extracted. This applies at all nesting levels and includes equivalent escaped names.
 
-Applications can also send structured `invalid_request`, `not_authorized`, `session_not_found`, `document_not_found`, `resource_limit`, and `internal_error` errors. The transport or server decides whether to reply or close the connection. It should avoid sending error replies to error messages.
+Applications can also send structured `invalid_request`, `not_authorized`, `session_not_found`, `document_not_found`, `resource_limit`, and `internal_error` errors. V3 adds `revision_conflict`. The transport or server decides whether to reply or close the connection. It should avoid sending error replies to error messages.
 
 The client's handshake identity is a claim. Client-supplied IDs select a requested resource. They convey no membership or authorization. The connection layer is responsible for authentication, allowed message directions, request matching, negotiation state, and authorization for each session and document. Client chat and presence updates omit sender identity. The server derives the participant from the authorized connection and assigns the chat message ID and timestamp when broadcasting.
 
@@ -89,15 +99,15 @@ The client's handshake identity is a claim. Client-supplied IDs select a request
 Client handshake and its correlated response
 
 ```json
-{"version":1,"type":"client_handshake","requestId":"00000000-0000-0000-0000-000000000001","payload":{"supportedVersions":[2,1],"identity":{"id":"00000000-0000-0000-0000-000000000005","displayName":"Alex"}}}
+{"version":1,"type":"client_handshake","requestId":"00000000-0000-0000-0000-000000000001","payload":{"supportedVersions":[3,2],"identity":{"id":"00000000-0000-0000-0000-000000000005","displayName":"Alex"}}}
 ```
 
 ```json
-{"version":1,"type":"server_handshake","requestId":"00000000-0000-0000-0000-000000000001","payload":{"selectedVersion":2}}
+{"version":1,"type":"server_handshake","requestId":"00000000-0000-0000-0000-000000000001","payload":{"selectedVersion":3}}
 ```
 
-Opaque synchronization update
+Relay delivery of revision 7, with illustrative opaque bytes
 
 ```json
-{"version":2,"type":"sync_payload","requestId":"00000000-0000-0000-0000-000000000009","payload":{"sessionId":"00000000-0000-0000-0000-000000000006","documentId":"00000000-0000-0000-0000-000000000007","payload":"AAH/gA=="}}
+{"version":3,"type":"sync_payload","requestId":"00000000-0000-0000-0000-000000000009","payload":{"sessionId":"00000000-0000-0000-0000-000000000006","documentId":"00000000-0000-0000-0000-000000000007","payload":"AAH/gA==","revision":7}}
 ```

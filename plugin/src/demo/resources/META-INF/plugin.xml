@@ -1,0 +1,11 @@
+<idea-plugin>
+    <id>dev.pairsync.sandbox.exercise</id>
+    <name>PairSync Sandbox Exercise</name>
+    <version>1</version>
+    <vendor>PairSync</vendor>
+    <depends>dev.pairsync</depends>
+    <depends>com.intellij.modules.platform</depends>
+    <extensions defaultExtensionNs="com.intellij">
+        <postStartupActivity implementation="dev.pairsync.plugin.SandboxExercise"/>
+    </extensions>
+</idea-plugin>

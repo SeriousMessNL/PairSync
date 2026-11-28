@@ -7,6 +7,7 @@ include(
     "protocol",
     "sync-api",
     "sync-crdt",
+    "sync-session",
     "transport-api",
     "transport-websocket",
     "relay-server",

@@ -71,10 +71,10 @@ class ProtocolCodecTest {
             "command_acknowledgement" to correlated(CommandAcknowledgement(session.id)),
             "document_subscribe" to correlated(DocumentSubscribe(session.id, documentId)),
             "document_unsubscribe" to correlated(DocumentUnsubscribe(session.id, documentId)),
-            "document_snapshot" to correlated(DocumentSnapshot(session.id, documentId, binaryPayload)),
+            "document_snapshot" to correlated(DocumentSnapshot(session.id, documentId, binaryPayload, 0)),
             "publish_document_snapshot" to correlated(PublishDocumentSnapshot(session.id, documentId, binaryPayload)),
             "sync_payload" to correlated(SyncPayload(session.id, documentId, binaryPayload)),
-            "sync_acknowledgement" to correlated(SyncAcknowledgement(session.id, documentId)),
+            "sync_acknowledgement" to correlated(SyncAcknowledgement(session.id, documentId, 1)),
             "cursor_update" to ProtocolEnvelope(CursorUpdate(session.id, documentId, cursor)),
             "cursor_updated" to ProtocolEnvelope(CursorUpdated(session.id, documentId, host.id, cursor)),
             "selection_update" to ProtocolEnvelope(SelectionUpdate(session.id, documentId, selection)),
@@ -169,8 +169,8 @@ class ProtocolCodecTest {
             Ping to Pong,
             CreateSessionRequest(project) to CreateSessionResponse(session, host.id, invitation),
             JoinSessionRequest(session.id, invitation) to JoinSessionResponse(session, guest.id),
-            DocumentSubscribe(session.id, documentId) to DocumentSnapshot(session.id, documentId, binaryPayload),
-            SyncPayload(session.id, documentId, binaryPayload) to SyncAcknowledgement(session.id, documentId),
+            DocumentSubscribe(session.id, documentId) to DocumentSnapshot(session.id, documentId, binaryPayload, 0),
+            SyncPayload(session.id, documentId, binaryPayload) to SyncAcknowledgement(session.id, documentId, 1),
         )
         val error = ProtocolError(ProtocolErrorCode.INVALID_REQUEST, "Request rejected")
 
@@ -208,7 +208,8 @@ class ProtocolCodecTest {
         assertEquals(1, ProtocolVersion.BOOTSTRAP)
         assertEquals(2, ProtocolVersion.negotiate(listOf(9, 2, 1)))
         assertEquals(2, ProtocolVersion.negotiate(listOf(1, 2, 9)))
-        assertNull(ProtocolVersion.negotiate(listOf(1, 3)))
+        assertEquals(3, ProtocolVersion.negotiate(listOf(1, 2, 3)))
+        assertNull(ProtocolVersion.negotiate(listOf(1, 4)))
         assertNull(ProtocolVersion.negotiate(emptyList()))
         val futureOnly = correlated(ClientHandshake(listOf(9), identity))
         assertEquals(futureOnly, roundTrip(futureOnly))
@@ -248,7 +249,7 @@ class ProtocolCodecTest {
     @Test
     fun unsupportedVersionsHaveTheirOwnErrorAndKeepValidCorrelation() {
         assertDecodeError(frame("ping", version = "1"), ProtocolErrorCode.UNSUPPORTED_VERSION)
-        assertDecodeError(frame("new_type", version = "3"), ProtocolErrorCode.UNSUPPORTED_VERSION)
+        assertDecodeError(frame("new_type", version = "4"), ProtocolErrorCode.UNSUPPORTED_VERSION)
         assertDecodeError(frame("server_handshake", """{"selectedVersion":1}"""), ProtocolErrorCode.UNSUPPORTED_VERSION)
         assertFailsWith<IllegalArgumentException> { ProtocolCodec.encode(ProtocolEnvelope(Ping, requestId, 1)) }
         assertFailsWith<IllegalArgumentException> { ProtocolCodec.encode(correlated(ServerHandshake(1))) }
@@ -355,6 +356,56 @@ class ProtocolCodecTest {
         }
     }
 
+    @Test
+    fun revisionedSnapshotsUpdatesAndAcknowledgementsPreserveOrderAndCorrelation() {
+        val tail = listOf(BinaryPayload.fromBytes(byteArrayOf(1)), BinaryPayload.fromBytes(byteArrayOf(2)))
+        val messages = listOf(
+            DocumentSnapshot(session.id, documentId, binaryPayload, 17, tail),
+            PublishDocumentSnapshot(session.id, documentId, binaryPayload, expectedRevision = 19),
+            SyncPayload(session.id, documentId, tail.first(), revision = 20),
+            SyncAcknowledgement(session.id, documentId, revision = 20),
+            ProtocolError(ProtocolErrorCode.REVISION_CONFLICT, "Checkpoint superseded"),
+        )
+        for (message in messages) {
+            val envelope = ProtocolEnvelope(message, requestId, 3)
+            assertEquals(envelope, roundTrip(envelope))
+            assertFailsWith<IllegalArgumentException> { envelope.copy(version = 2) }
+        }
+    }
+
+    @Test
+    fun legacyWireShapeSurvivesAndRejectsEvenEmptyV3Fields() {
+        val scope = """"sessionId":"${session.id.value}","documentId":"${documentId.value}""""
+        val withBytes = """$scope,"payload":"AAH/gA==""""
+        for ((type, members, extra) in listOf(
+            Triple("document_snapshot", withBytes, """"updates":[]"""),
+            Triple("document_snapshot", withBytes, """"baseRevision":null"""),
+            Triple("publish_document_snapshot", withBytes, """"expectedRevision":null"""),
+            Triple("sync_payload", withBytes, """"revision":null"""),
+            Triple("sync_acknowledgement", scope, """"revision":null"""),
+        )) {
+            val wire = frame(type, "{$members}", version = "2")
+            val decoded = ProtocolCodec.decode(wire)
+            assertEquals(Json.parseToJsonElement(wire), Json.parseToJsonElement(ProtocolCodec.encode(decoded)))
+            assertDecodeError(frame(type, "{$members,$extra}", version = "2"), ProtocolErrorCode.MALFORMED_MESSAGE)
+        }
+    }
+
+    @Test
+    fun invalidRevisionsAndIncompleteV3ResponsesAreRejected() {
+        val scope = """"sessionId":"${session.id.value}","documentId":"${documentId.value}""""
+        val bytes = """$scope,"payload":"AAH/gA==""""
+        for ((type, members) in listOf(
+            "document_snapshot" to bytes,
+            "sync_acknowledgement" to scope,
+            "sync_payload" to """$bytes,"revision":0""",
+            "sync_payload" to """$bytes,"revision":"1"""",
+            "sync_payload" to """$bytes,"revision":1.0""",
+            "publish_document_snapshot" to """$bytes,"expectedRevision":-1""",
+            "document_snapshot" to """$bytes,"baseRevision":2147483647,"updates":["AA=="]""",
+        )) assertDecodeError(frame(type, "{$members}"), ProtocolErrorCode.MALFORMED_MESSAGE)
+    }
+
     private fun correlated(message: CorrelatedMessage): ProtocolEnvelope = ProtocolEnvelope(message, requestId)
 
     private fun roundTrip(envelope: ProtocolEnvelope) = ProtocolCodec.decode(ProtocolCodec.encode(envelope))
@@ -362,7 +413,7 @@ class ProtocolCodecTest {
     private fun frame(
         type: String,
         payload: String = "{}",
-        version: String = if (type == "client_handshake" || type == "server_handshake") "1" else "2",
+        version: String = if (type == "client_handshake" || type == "server_handshake") "1" else "3",
         request: String? = "\"${requestId.value}\"",
     ): String {
         val correlation = request?.let { ""","requestId":$it""" }.orEmpty()
