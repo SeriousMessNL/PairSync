@@ -49,4 +49,24 @@ class IdentifiersTest {
         val second = DocumentId.generate()
         assertNotEquals(first, second)
     }
+
+    @Test
+    fun userIdsWrapUuidsAndGenerateDistinctValues() {
+        val uuid = UUID.randomUUID()
+        val id = UserId(uuid)
+
+        assertEquals(uuid, id.value)
+        assertEquals(UserId(uuid), id)
+        assertNotEquals(UserId.generate(), UserId.generate())
+    }
+
+    @Test
+    fun chatMessageIdsWrapUuidsAndGenerateDistinctValues() {
+        val uuid = UUID.randomUUID()
+        val id = ChatMessageId(uuid)
+
+        assertEquals(uuid, id.value)
+        assertEquals(ChatMessageId(uuid), id)
+        assertNotEquals(ChatMessageId.generate(), ChatMessageId.generate())
+    }
 }

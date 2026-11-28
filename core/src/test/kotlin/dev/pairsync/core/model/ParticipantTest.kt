@@ -33,10 +33,10 @@ class ParticipantTest {
     fun participantConnectionStateCanBeUpdated() {
         val participantId = ParticipantId.generate()
         val participant = Participant(participantId, "Alex")
-        val updatedParticipantId = participant.copy(connectionState = ConnectionState.DISCONNECTED)
-        assertEquals(participantId, updatedParticipantId)
-        assertEquals(ConnectionState.CONNECTED, participant.connectionState)
-        assertEquals("Alex", participant.displayName)
+        val updatedParticipant = participant.copy(connectionState = ConnectionState.CONNECTED)
+        assertEquals(participant.id, updatedParticipant.id)
+        assertEquals(participant.displayName, updatedParticipant.displayName)
+        assertEquals(ConnectionState.CONNECTED, updatedParticipant.connectionState)
         assertEquals(ConnectionState.DISCONNECTED, participant.connectionState)
     }
 }

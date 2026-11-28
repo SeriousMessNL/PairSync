@@ -31,3 +31,17 @@ value class DocumentId(val value: UUID) {
         fun generate(): DocumentId = DocumentId(UUID.randomUUID())
     }
 }
+
+@JvmInline
+value class UserId(val value: UUID) {
+    companion object {
+        fun generate(): UserId = UserId(UUID.randomUUID())
+    }
+}
+
+@JvmInline
+value class ChatMessageId(val value: UUID) {
+    companion object {
+        fun generate(): ChatMessageId = ChatMessageId(UUID.randomUUID())
+    }
+}
