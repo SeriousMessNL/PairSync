@@ -6,7 +6,7 @@ The protocol uses one UTF-8 JSON object per message. A transport defines framing
 
 | Field | Wire value |
 | --- | --- |
-| `version` | Required positive 32-bit JSON integer. Bootstrap messages use `1`. Negotiated traffic uses `2` through `5`. |
+| `version` | Required positive 32-bit JSON integer. Bootstrap messages use `1`. Negotiated traffic uses `2` through `6`. |
 | `type` | Required case-sensitive message name from the table below. |
 | `requestId` | UUID string. The message table specifies when it is required, optional, or forbidden. Omit it when absent. |
 | `payload` | Required object containing the message fields. Use `{}` for messages without fields. |
@@ -17,7 +17,13 @@ A requester generates a fresh request ID. Its direct response or error echoes th
 
 The client sends `client_handshake` using the bootstrap envelope and offers a nonempty list of distinct positive versions. The server selects the highest common version via `ProtocolVersion.negotiate` and returns it in `server_handshake` using the bootstrap envelope and the original request ID. The client verifies that the selection was offered, then both peers use the selected version. On no overlap, the server sends a correlated `unsupported_version` error in the bootstrap envelope, with its own supported versions, and the connection remains unnegotiated.
 
-V2 introduced invitations and the session lifecycle. V3 adds revisioned document replay, v4 adds project sharing, and v5 adds CRDT-relative presence. The host's negotiated version applies to the entire room. A peer with a valid invitation and a different version receives `unsupported_version` with the room's version. The plugin reconnects with that version when joining a v3 or v4 room. The relay continues to serve v2 clients. A v1-only peer receives an unsupported-version error during the bootstrap exchange.
+V2 introduced invitations and the session lifecycle. V3 adds revisioned document replay, v4 adds project sharing, v5 adds CRDT-relative presence, and v6 adds the shared project name to session responses. A room created with v5 or v6 accepts both versions. The relay stamps each connection's negotiated version on events and replies. Earlier rooms retain their own schemas and reject mismatched versions with `unsupported_version` and their room version. The plugin retries with that version when joining a supported older room.
+
+## Protocol v6 project name
+
+The relay stores the name from the host's `create_session_request` and includes `projectName` in `create_session_response` and `join_session_response` for v6 connections. The fields for v5 and older connections stay as before.
+
+Chat keeps its existing messages and acknowledgement rules. The relay rejects submissions above 4,000 UTF-16 code units with a correlated `resource_limit` error.
 
 ## Protocol v5 presence
 

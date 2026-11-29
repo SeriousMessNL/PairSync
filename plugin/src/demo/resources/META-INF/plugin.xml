@@ -6,6 +6,7 @@
     <depends>dev.pairsync</depends>
     <depends>com.intellij.modules.platform</depends>
     <extensions defaultExtensionNs="com.intellij">
+        <applicationInitializedListener implementation="dev.pairsync.plugin.SandboxExerciseStartup"/>
         <postStartupActivity implementation="dev.pairsync.plugin.SandboxExercise"/>
         <postStartupActivity implementation="dev.pairsync.plugin.SandboxExerciseProject"/>
     </extensions>

@@ -8,6 +8,8 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import dev.pairsync.core.model.*
 import dev.pairsync.protocol.*
+import dev.pairsync.plugin.settings.Palette
+import dev.pairsync.plugin.settings.Preferences
 import dev.pairsync.relay.RelayConfig
 import dev.pairsync.relay.RelayServer
 import dev.pairsync.sync.automerge.AutomergeTextDocuments
@@ -76,11 +78,20 @@ class EditorIntegrationTest : BasePlatformTestCase() {
                     assertTrue(carets().all { pane -> pane.map { it.offset } == listOf(6, 6) })
                     assertTrue(selections().all { pane ->
                         pane.single().let { it.startOffset == 5 && it.endOffset == 11 &&
-                            it.getTextAttributes(editor.colorsScheme)?.backgroundColor?.alpha == 78 }
+                            it.getTextAttributes(editor.colorsScheme)?.backgroundColor?.alpha == 80 }
                     })
                     for (background in listOf(java.awt.Color.WHITE, java.awt.Color.DARK_GRAY)) {
                         assertFalse(participantColor(other, background) == participantColor(third, background))
                     }
+                    val themed = Preferences().withPalette(Palette.NORD)
+                        .copy(cursorThickness = 5, showLabels = false, selectionOpacity = 50)
+                    presence.render(session, themed)
+                    assertTrue(carets().all { pane -> pane.all { it.widthInPixels == com.intellij.util.ui.JBUI.scale(6) } })
+                    assertTrue(selections().all { pane ->
+                        pane.single().getTextAttributes(editor.colorsScheme)?.backgroundColor?.alpha == 144
+                    })
+                    presence.render(session, themed.copy(showPresence = false))
+                    assertTrue(carets().all { it.isEmpty() } && selections().all { it.isEmpty() })
                     presence.follow(other.id)
                     assertEquals(other.id, presence.following)
                     presence.receive(PresenceUpdated(session.id, other.id, 3, null), session)

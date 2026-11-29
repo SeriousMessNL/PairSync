@@ -46,7 +46,7 @@ class RelayIntegrationTest {
             val reply = socket.envelope()
             assertEquals(id, reply.requestId)
             val error = assertIs<ProtocolError>(reply.message)
-            assertEquals(listOf(2, 3, 4, 5), error.supportedVersions)
+            assertEquals(listOf(2, 3, 4, 5, 6), error.supportedVersions)
         }
     }
 
@@ -112,6 +112,26 @@ class RelayIntegrationTest {
         // A marker sent after both earlier requests have been processed exposes any leaked event ahead of it.
         outsider.request(ChatSubmit(other.session.id, "marker"))
         assertEquals("marker", assertIs<ChatBroadcast>(outsider.next()).message.text)
+    }
+
+    @Test
+    fun chatLimitAndNamedRoomsSupportMixedV5AndV6Peers() = scenario {
+        val host = connect("Host", version = 6)
+        val oldGuest = connect("Guest", version = 5)
+        val namedGuest = connect("Named guest", version = 6)
+        val room = host.create()
+        assertEquals("Demo", room.projectName)
+        assertNull(oldGuest.join(room).projectName)
+        assertIs<ParticipantJoined>(host.next())
+        assertEquals("Demo", namedGuest.join(room).projectName)
+        assertIs<ParticipantJoined>(host.next())
+        assertIs<ParticipantJoined>(oldGuest.next())
+        rejected(ProtocolErrorCode.RESOURCE_LIMIT) { oldGuest.request(ChatSubmit(room.session.id, "a".repeat(MAX_CHAT_UNITS + 1))) }
+        val text = "multi\nline <message>"
+        assertIs<CommandAcknowledgement>(oldGuest.request(ChatSubmit(room.session.id, text)).message)
+        assertEquals(text, assertIs<ChatBroadcast>(host.next()).message.text)
+        assertEquals(text, assertIs<ChatBroadcast>(oldGuest.next()).message.text)
+        assertEquals(text, assertIs<ChatBroadcast>(namedGuest.next()).message.text)
     }
 
     @Test

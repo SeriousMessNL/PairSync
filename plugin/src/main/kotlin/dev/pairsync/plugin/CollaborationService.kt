@@ -1,13 +1,17 @@
 package dev.pairsync.plugin
 
 import com.intellij.openapi.application.EDT
+import com.intellij.openapi.Disposable
+import com.intellij.notification.Notification
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.fileEditor.FileEditorManagerEvent
-import com.intellij.openapi.fileEditor.FileEditorOpenRequest
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
@@ -22,6 +26,7 @@ import com.intellij.ui.components.JBTextArea
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VirtualFile
 import dev.pairsync.core.model.*
+import dev.pairsync.plugin.settings.*
 import dev.pairsync.protocol.*
 import dev.pairsync.sync.automerge.AutomergeTextDocuments
 import dev.pairsync.sync.session.*
@@ -29,7 +34,8 @@ import dev.pairsync.transport.*
 import dev.pairsync.transport.websocket.WebSocketTransport
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import java.net.URI
+import java.awt.Toolkit
+import java.awt.KeyboardFocusManager
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -56,29 +62,52 @@ internal data class CollaborationView(
     val presence: Map<ParticipantId, ParticipantAvailability> = emptyMap(),
     val presencePaths: Map<DocumentId, String> = emptyMap(),
     val following: ParticipantId? = null,
-)
+    val projectName: String = "",
+    val protocol: Int? = null,
+    val latencyMillis: Long? = null,
+    val chat: ChatView = ChatView(),
+    val sync: Map<String, DocumentProgress> = emptyMap(),
+    val transfer: TransferProgress? = null,
+) {
+    fun syncSummary(): String {
+        if (session == null) return connection
+        if (sync.values.any { it.phase == DocumentPhase.RECOVERY_REQUIRED }) return "Out of sync"
+        val pending = sync.values.sumOf { it.pending }
+        if (pending > 0) return "$pending pending update${if (pending == 1) "" else "s"}"
+        if (sync.values.any { it.phase != DocumentPhase.READY }) return "Synchronizing…"
+        if (transfer != null) return "Transferring project files…"
+        return if (sync.isEmpty()) "No attached documents" else "All attached documents synchronized"
+    }
+}
+
+internal data class DocumentProgress(val phase: DocumentPhase, val pending: Int = 0)
+internal data class TransferProgress(val bytes: Int, val total: Int)
 
 /** UI state and attachment ownership are confined to EDT. The service scope follows the project and plugin. */
 @Service(Service.Level.PROJECT)
-internal class CollaborationService(private val project: Project, private val scope: CoroutineScope) {
+internal class CollaborationService(private val project: Project, private val scope: CoroutineScope) : Disposable {
     private val current = MutableStateFlow(CollaborationView())
     val state = current.asStateFlow()
-    private var lifetime: Job? = null
+    @Volatile private var lifetime: Job? = null
     private var invitation: String? = null
     private var active: ActiveSession? = null
     private var departure: CompletableDeferred<String>? = null
+    private val settings get() = PairSyncSettings.get().getState()
+    private val log = Logger.getInstance(CollaborationService::class.java)
 
     fun invitation() = invitation
 
+    fun hasLiveSessionWork() = lifetime?.isCompleted == false
+
     fun connect(endpoint: String, name: String, code: String?) {
-        if (lifetime?.isCompleted == false) return
+        if (hasLiveSessionWork()) return
         current.value = CollaborationView("Connecting", busy = true)
         lifetime = scope.launch(Dispatchers.EDT) {
             var terminal = "Disconnected"
             try {
                 val identity = UserIdentity(UserId.generate(), name.trim())
-                val uri = runCatching { URI.create(endpoint.trim()) }.getOrNull()
-                    ?: error("Invalid relay URL")
+                val uri = validateRelayUrl(endpoint.trim())
+                val config = settings.transport()
                 val join = code?.let {
                     runCatching {
                         val parts = it.trim().split('.')
@@ -92,21 +121,26 @@ internal class CollaborationService(private val project: Project, private val sc
                     val request = join ?: CreateSessionRequest(SharedProject(ProjectId.generate(), project.name))
                     suspend fun requestWithVersions(offers: List<Int>): ProtocolMessage {
                         withContext(Dispatchers.IO) {
-                            socket = WebSocketTransport().connect(uri, ClientHandshake(offers, identity))
+                            socket = WebSocketTransport(config).connect(uri, ClientHandshake(offers, identity))
                         }
                         return checkNotNull(socket).request(request).message
                     }
                     val reply = try {
-                        requestWithVersions(listOf(3, 4, ProtocolVersion.PRESENCE))
+                        requestWithVersions(ProtocolVersion.supportedVersions.filter { it >= 3 })
                     } catch (error: TransportException) {
                         val version = error.supportedVersions?.singleOrNull()
                         if (join == null || error.protocolCode != ProtocolErrorCode.UNSUPPORTED_VERSION ||
-                            version !in 3..4) throw error
+                            version !in 3..ProtocolVersion.PRESENCE) throw error
                         checkNotNull(socket).close()
                         socket = null
                         requestWithVersions(listOf(checkNotNull(version)))
                     }
                     val connection = checkNotNull(socket)
+                    val projectName = when (reply) {
+                        is CreateSessionResponse -> reply.projectName ?: project.name
+                        is JoinSessionResponse -> reply.projectName ?: "Shared project"
+                        else -> "Shared project"
+                    }.filterNot(Char::isISOControl)
                     val (room, selfId) = when (reply) {
                         is CreateSessionResponse -> {
                             invitation = "${reply.session.id.value}.${reply.invitationToken.value}"
@@ -137,6 +171,14 @@ internal class CollaborationService(private val project: Project, private val sc
                                         active?.presence?.receive(event, session)
                                         session
                                     }
+                                    is ChatBroadcast -> {
+                                        if (event.sessionId == session.id) {
+                                            session.getParticipant(event.message.senderId)?.let { sender ->
+                                                active?.receiveChat(event.message, sender)
+                                            }
+                                        }
+                                        session
+                                    }
                                     is SessionEnded -> { ended.complete("Session ended by host"); session }
                                     else -> session
                                 }
@@ -148,9 +190,17 @@ internal class CollaborationService(private val project: Project, private val sc
                         active = session
                         current.value = CollaborationView("Connected", room, join == null, busy = true,
                             projectProtocol = version >= 4, selfId = selfId,
-                            presenceEnabled = version >= ProtocolVersion.PRESENCE)
+                            presenceEnabled = version >= ProtocolVersion.PRESENCE,
+                            projectName = projectName, protocol = version)
+                        if (settings.diagnostics) log.info("PairSync session connected using protocol v$version")
                         if (current.value.presenceEnabled) session.startPresence()
                         if (join != null && current.value.projectProtocol) session.fetchManifest()
+                        val latency = launch {
+                            connection.roundTripMillis.collect { sample -> current.update { it.copy(latencyMillis = sample) } }
+                        }
+                        val preferences = launch {
+                            PairSyncSettings.get().changes.collect { session.trimChat(it.chatHistory) }
+                        }
                         val monitor = launch {
                             connection.state.first { it is TransportState.Disconnected }
                             ended.complete("Connection lost. Check local edits before rejoining.")
@@ -161,6 +211,8 @@ internal class CollaborationService(private val project: Project, private val sc
                             active = null
                             withContext(NonCancellable) {
                                 session.close()
+                                latency.cancel()
+                                preferences.cancel()
                                 monitor.cancel()
                                 if (connection.state.value is TransportState.Connected) {
                                     runCatching { connection.request(LeaveSession(room.id)) }
@@ -179,6 +231,7 @@ internal class CollaborationService(private val project: Project, private val sc
             } catch (error: LinkageError) {
                 terminal = "Incompatible plugin library — ${error.javaClass.simpleName}"
             } finally {
+                if (settings.diagnostics) log.info("PairSync session closed")
                 invitation = null
                 departure = null
                 current.value = CollaborationView(terminal)
@@ -189,6 +242,20 @@ internal class CollaborationService(private val project: Project, private val sc
     fun leave() {
         if (departure?.complete("Disconnected") == null) lifetime?.cancel()
     }
+
+    override fun dispose() { lifetime?.cancel() }
+
+    fun copyInvitation() {
+        invitation?.let {
+            com.intellij.openapi.ide.CopyPasteManager.getInstance()
+                .setContents(java.awt.datatransfer.StringSelection(it))
+        }
+    }
+
+    fun sendChat(text: String) { active?.sendChat(text) }
+    fun setChatReading(visible: Boolean) { active?.setChatReading(visible) }
+    fun clearChat() { active?.clearChat() }
+    fun refreshManifest() { active?.fetchManifest() }
 
     fun shareActive() {
         val session = active ?: return
@@ -258,6 +325,9 @@ internal class CollaborationService(private val project: Project, private val sc
         private var proposed: ProjectSnapshot? = null
         private var workspace: GuestWorkspace? = null
         private var stopping = false
+        private val chat = SessionChat(selfId)
+        private var chatSend: Job? = null
+        private var lastChatAlert = 0L
         var presence: EditorPresence? = null
             private set
         private var presenceJob: Job? = null
@@ -270,6 +340,63 @@ internal class CollaborationService(private val project: Project, private val sc
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<DocumentId, String>?) = size > ProjectLimits.ENTRIES
         }
         private val base = project.basePath?.let { Path.of(it).toAbsolutePath().normalize() }
+
+        fun receiveChat(message: ChatMessage, sender: Participant) {
+            if (message.text.length > MAX_CHAT_UNITS) return
+            val prefs = settings
+            val hidden = chat.receive(message, sender, prefs.chatHistory)
+            current.update { it.copy(chat = chat.view(it.chat)) }
+            val now = System.nanoTime()
+            val away = KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow == null
+            if (hidden && away && (prefs.chatNotify || prefs.chatSound) &&
+                (lastChatAlert == 0L || now - lastChatAlert >= 3_000_000_000L)) {
+                lastChatAlert = now
+                if (prefs.chatNotify) Notification("PairSync Chat", "PairSync", "New session chat message",
+                    NotificationType.INFORMATION).notify(project)
+                if (prefs.chatSound) Toolkit.getDefaultToolkit().beep()
+            }
+        }
+
+        fun sendChat(text: String) {
+            if (stopping || chatSend?.isActive == true) return
+            if (text.isBlank() || text.length > MAX_CHAT_UNITS || text.any { it.isISOControl() && it !in "\n\t" }) {
+                chatStatus(false, "Enter a message of up to $MAX_CHAT_UNITS characters.")
+                return
+            }
+            chatStatus(true, "Sending…")
+            chatSend = owner.launch {
+                try {
+                    connection.request(ChatSubmit(room, text))
+                    current.update { it.copy(chat = it.chat.copy(sending = false,
+                        status = "Accepted by relay", accepted = it.chat.accepted + 1)) }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: TransportException) {
+                    chatStatus(false, if (error.protocolCode != null) "Relay rejected the message"
+                        else "Delivery unconfirmed. Your draft was kept.")
+                }
+            }
+        }
+
+        fun setChatReading(visible: Boolean) {
+            if (chat.visible == visible) return
+            chat.setReading(visible)
+            current.update { it.copy(chat = chat.view(it.chat)) }
+        }
+
+        fun clearChat() {
+            chat.clear()
+            current.update { it.copy(chat = chat.view(it.chat.copy(status = ""))) }
+        }
+
+        fun trimChat(limit: Int) {
+            chat.trim(limit)
+            current.update { it.copy(chat = chat.view(it.chat)) }
+        }
+
+        private fun chatStatus(sending: Boolean, status: String) {
+            current.update { it.copy(chat = it.chat.copy(sending = sending, status = status)) }
+        }
 
         init {
             bus.subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
@@ -333,7 +460,7 @@ internal class CollaborationService(private val project: Project, private val sc
                     attachments.remove(id)
                     if (!stopping) {
                         val docs = current.value.documents - attachment.path
-                        current.value = current.value.copy(documents = docs, document = "Shared file closed")
+                        current.update { it.copy(documents = docs, document = "Shared file closed", sync = it.sync - attachment.path) }
                     }
                 }
             }
@@ -346,6 +473,7 @@ internal class CollaborationService(private val project: Project, private val sc
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: Exception) {
+                        updateProgress(path, DocumentProgress(DocumentPhase.RECOVERY_REQUIRED))
                         documentStatus(path, "Out of sync — ${error.message ?: error.javaClass.simpleName}", true)
                     }
                 }
@@ -356,6 +484,12 @@ internal class CollaborationService(private val project: Project, private val sc
 
         fun select(file: VirtualFile) {
             if (current.value.manifest.revision == 0) {
+                val path = base?.let { relative(file, it) }
+                val blocked = exclusions(project.service<PairSyncProjectSettings>().getState().excludedPaths)
+                if (path != null && isSharingExcluded(path, blocked)) {
+                    status("This file is excluded by PairSync privacy settings")
+                    return
+                }
                 if (legacy.size >= ProjectLimits.ENTRIES && file !in legacy) {
                     status("Shared file selection limit reached")
                     return
@@ -370,7 +504,7 @@ internal class CollaborationService(private val project: Project, private val sc
             stopping = true
             bus.disconnect()
             val jobs = attachments.values.map { it.job } + provisioning.values +
-                listOfNotNull(rescan, work, presenceJob, followOpen)
+                listOfNotNull(rescan, work, presenceJob, followOpen, chatSend)
             jobs.forEach { it.cancel() }
             jobs.joinAll()
             attachments.clear()
@@ -387,14 +521,14 @@ internal class CollaborationService(private val project: Project, private val sc
                     while (isActive) {
                         val view = current.value
                         val session = view.session ?: break
-                        val local = editorPresence.capture()
+                        val local = editorPresence.capture().takeIf { settings.publishPresence }
                         // A quiet refresh repairs the final state if a relay rate limit dropped a burst.
                         if (local != published || ++samplesSinceSend >= 100) {
                             withContext(Dispatchers.IO) { connection.send(PresenceUpdate(room, local)) }
                             published = local
                             samplesSinceSend = 0
                         }
-                        editorPresence.render(session)
+                        editorPresence.render(session, settings)
                         updateFollowing(editorPresence)
                         val availability = session.participants.keys.mapNotNull { id ->
                             editorPresence.active(id)?.let { id to ParticipantAvailability(it.documentId, it.focused) }
@@ -437,6 +571,10 @@ internal class CollaborationService(private val project: Project, private val sc
                 return
             }
             val id = target.documentId
+            if (followDocument != null && followDocument != id && !settings.followFileSwitches) {
+                follow(null)
+                return
+            }
             if (followDocument != id) {
                 followOpen?.cancel()
                 followDocument = id
@@ -454,7 +592,7 @@ internal class CollaborationService(private val project: Project, private val sc
                             if (id !in attachments) openedForFollow.add(id)
                             try {
                                 // Open at the IDE's own caret, then scroll once the displayed history catches up.
-                                editors.openFile(file, FileEditorOpenRequest.withFocus(false))
+                                OpenFileDescriptor(project, file).navigate(false)
                                 if (!editors.isFileOpen(file)) {
                                     follow(null)
                                     return@launch
@@ -475,7 +613,7 @@ internal class CollaborationService(private val project: Project, private val sc
                 follow(null)
                 return
             }
-            editorPresence.scrollToTarget(target)
+            editorPresence.scrollToTarget(target, settings.centerFollowedCaret)
         }
 
         private suspend fun findFollowFile(entry: ProjectEntry): VirtualFile? {
@@ -555,7 +693,8 @@ internal class CollaborationService(private val project: Project, private val sc
                 projectStatus("Scanning project files")
                 val moved = publishedFiles.mapNotNull { (id, file) -> relative(file, root)?.let { it to id } }.toMap()
                 val legacyIds = legacy.mapNotNull { file -> relative(file, root)?.let { it to documentId(it) } }.toMap()
-                val candidate = withContext(Dispatchers.IO) { scanProject(root, includes, snapshot, moved, legacyIds) }
+                val blocked = exclusions(project.service<PairSyncProjectSettings>().getState().excludedPaths)
+                val candidate = withContext(Dispatchers.IO) { scanProject(root, includes, snapshot, moved, legacyIds, blocked) }
                 if (snapshot?.manifest?.entries == candidate.manifest.entries) {
                     projectStatus("Shared project is up to date")
                     return@projectWork
@@ -596,6 +735,7 @@ internal class CollaborationService(private val project: Project, private val sc
                 val transfer = newFileId()
                 val total = existing?.downloadSize(manifest) ?: manifest.entries.sumOf { it.bytes }
                 var bytes = 0
+                current.update { it.copy(transfer = TransferProgress(0, total)) }
                 projectStatus("Preparing workspace")
                 val download: suspend (Path, ProjectEntry) -> Unit = { path, entry ->
                     downloadProjectFile(path, entry, { offset ->
@@ -603,6 +743,7 @@ internal class CollaborationService(private val project: Project, private val sc
                         (connection.request(GetProjectChunk(room, key)).message as ProjectChunkReply).data.toByteArray()
                     }) {
                         bytes += it
+                        current.update { state -> state.copy(transfer = TransferProgress(bytes, total)) }
                         projectStatus("Transferred $bytes of $total bytes")
                     }
                 }
@@ -627,6 +768,7 @@ internal class CollaborationService(private val project: Project, private val sc
                     current.value = current.value.copy(workspaceReady = true, workspaceRevision = manifest.revision)
                     projectStatus("Workspace ready at manifest r${manifest.revision}")
                 } finally {
+                    current.update { it.copy(transfer = null) }
                     withContext(NonCancellable) {
                         if (connection.state.value is TransportState.Connected) {
                             runCatching { connection.request(CancelProjectTransfer(room, transfer)) }
@@ -709,6 +851,7 @@ internal class CollaborationService(private val project: Project, private val sc
                 }
             }
             val doc = checkNotNull(FileDocumentManager.getInstance().getDocument(file)) { "Choose a text file" }
+            updateProgress(path, DocumentProgress(DocumentPhase.OPENING))
             documentStatus(path, "Opening $path", true)
             val initial = doc.immutableCharSequence.toString()
             val installed = workspace?.entry(path)
@@ -753,6 +896,10 @@ internal class CollaborationService(private val project: Project, private val sc
             current.update { it.copy(projectStatus = message) }
         }
 
+        private fun updateProgress(path: String, progress: DocumentProgress) {
+            current.update { it.copy(sync = it.sync + (path to progress)) }
+        }
+
         private suspend fun bindEditor(path: String, doc: Document, shared: SharedText, followingFile: Boolean,
             canReplace: () -> Boolean,
         ): Unit = coroutineScope {
@@ -779,6 +926,7 @@ internal class CollaborationService(private val project: Project, private val sc
                     shared.state.collect {
                         binding.render()
                         val latest = shared.state.value
+                        updateProgress(path, DocumentProgress(latest.phase, latest.unconfirmedEdits))
                         documentStatus(path, "$path — ${if (latest.text == doc.immutableCharSequence.toString()) latest.phase.name else "Applying changes"} (r${latest.relayRevision})")
                     }
                 }

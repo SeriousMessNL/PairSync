@@ -56,6 +56,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
 
     private class Room(
         var session: Session, val invitation: InvitationToken, val peers: MutableSet<RelayPeer>, val version: Int,
+        val projectName: String,
     ) {
         var manifest = ProjectManifest.EMPTY
         val pendingChunks = mutableMapOf<RelayPeer, PendingChunk>()
@@ -226,8 +227,10 @@ internal class RelayRegistry(private val config: RelayConfig) {
         val host = participant(peer, colorSlot = 0)
         val session = Session(SessionId.generate(), message.project.id, host.id, mapOf(host.id to host))
         val token = InvitationToken(Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes)))
-        if (send(peer, CreateSessionResponse(session, host.id, token), id)) {
-            rooms[session.id] = Room(session, token, mutableSetOf(peer), checkNotNull(peer.version))
+        val version = checkNotNull(peer.version)
+        val name = message.project.name
+        if (send(peer, CreateSessionResponse(session, host.id, token, name.takeIf { version >= ProtocolVersion.PROJECT_NAME }), id)) {
+            rooms[session.id] = Room(session, token, mutableSetOf(peer), version, name)
             peer.sessionId = session.id
         } else if (peer.closing == null) reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
     }
@@ -239,7 +242,8 @@ internal class RelayRegistry(private val config: RelayConfig) {
                 room.invitation.value.encodeToByteArray(), message.invitationToken.value.encodeToByteArray(),
             )
         ) return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
-        if (room.version != peer.version) {
+        val version = checkNotNull(peer.version)
+        if (room.version != version && minOf(room.version, version) < ProtocolVersion.PRESENCE) {
             send(peer, ProtocolError(ProtocolErrorCode.UNSUPPORTED_VERSION, "Session version differs", listOf(room.version)), id)
             return
         }
@@ -248,7 +252,8 @@ internal class RelayRegistry(private val config: RelayConfig) {
         val occupied = room.session.participants.values.mapNotNullTo(mutableSetOf()) { it.colorSlot }
         val guest = participant(peer, (1..room.peers.size).first { it !in occupied })
         val updated = room.session.addParticipant(guest)
-        if (!send(peer, JoinSessionResponse(updated, guest.id), id)) {
+        val name = room.projectName.takeIf { version >= ProtocolVersion.PROJECT_NAME }
+        if (!send(peer, JoinSessionResponse(updated, guest.id, name), id)) {
             if (peer.closing == null) reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
             return
         }
@@ -258,7 +263,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
         peer.sessionId = updated.id
         if (room.version >= ProtocolVersion.PRESENCE) {
             room.peers.mapNotNull { it.presence }.filter { it.active != null }.forEach { replay ->
-                encode(replay, null, room.version)?.let { peer.outgoing.offer(replay.participantId, it) }
+                encode(replay, null, version)?.let { peer.outgoing.offer(replay.participantId, it) }
             }
         }
     }
@@ -302,6 +307,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
     }
 
     private fun chat(peer: RelayPeer, room: Room, message: ChatSubmit, id: RequestId) {
+        if (message.text.length > MAX_CHAT_UNITS) return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
         val chat = ChatMessage(ChatMessageId.generate(), peer.participantId, message.text, Instant.now())
         if (!broadcast(room, ChatBroadcast(room.session.id, chat))) return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
         send(peer, CommandAcknowledgement(room.session.id), id)
@@ -458,7 +464,13 @@ internal class RelayRegistry(private val config: RelayConfig) {
         val event = PresenceUpdated(room.session.id, peer.participantId, ++peer.presenceSequence, active)
         val bytes = encode(event, null, room.version) ?: return
         peer.presence = event.takeIf { active != null }
-        room.peers.filter { it != peer }.forEach { it.outgoing.offer(peer.participantId, bytes) }
+        val frames = mutableMapOf(room.version to bytes)
+        for (recipient in room.peers) {
+            if (recipient == peer) continue
+            val version = checkNotNull(recipient.version)
+            val frame = frames.getOrPut(version) { checkNotNull(encode(event, null, version)) }
+            recipient.outgoing.offer(peer.participantId, frame)
+        }
     }
 
     private inline fun inRoom(peer: RelayPeer, sessionId: SessionId, id: RequestId?, action: (Room) -> Unit) {
@@ -475,8 +487,11 @@ internal class RelayRegistry(private val config: RelayConfig) {
         room: Room, message: ProtocolMessage, except: RelayPeer? = null, documentId: DocumentId? = null,
     ): Boolean {
         val bytes = encode(message, null, room.version) ?: return false
+        val frames = mutableMapOf(room.version to bytes)
         for (recipient in room.peers) {
-            if (recipient != except && (documentId == null || documentId in recipient.subscriptions)) offer(recipient, bytes)
+            if (recipient == except || documentId != null && documentId !in recipient.subscriptions) continue
+            val version = checkNotNull(recipient.version)
+            offer(recipient, frames.getOrPut(version) { checkNotNull(encode(message, null, version)) })
         }
         return true
     }

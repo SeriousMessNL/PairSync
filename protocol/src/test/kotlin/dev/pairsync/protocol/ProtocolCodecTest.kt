@@ -211,7 +211,8 @@ class ProtocolCodecTest {
         assertEquals(3, ProtocolVersion.negotiate(listOf(1, 2, 3)))
         assertEquals(4, ProtocolVersion.negotiate(listOf(1, 3, 4)))
         assertEquals(5, ProtocolVersion.negotiate(listOf(3, 5, 4)))
-        assertNull(ProtocolVersion.negotiate(listOf(1, 6)))
+        assertEquals(6, ProtocolVersion.negotiate(listOf(1, 6)))
+        assertNull(ProtocolVersion.negotiate(listOf(1, 7)))
         assertNull(ProtocolVersion.negotiate(emptyList()))
         val futureOnly = correlated(ClientHandshake(listOf(9), identity))
         assertEquals(futureOnly, roundTrip(futureOnly))
@@ -226,7 +227,7 @@ class ProtocolCodecTest {
         assertEquals(update, roundTrip(update))
         assertEquals(broadcast, roundTrip(broadcast))
         val encoded = ProtocolCodec.encode(broadcast)
-        assertDecodeError(encoded.replace("\"version\":5", "\"version\":4"), ProtocolErrorCode.UNSUPPORTED_VERSION, null)
+        assertDecodeError(encoded.replace("\"version\":6", "\"version\":4"), ProtocolErrorCode.UNSUPPORTED_VERSION, null)
         assertDecodeError(encoded.replace("\"sequence\":3", "\"sequence\":0"), ProtocolErrorCode.MALFORMED_MESSAGE, null)
         assertDecodeError(encoded.replace("5@0123", "4@123"), ProtocolErrorCode.MALFORMED_MESSAGE, null)
         assertDecodeError(encoded.replace("\"end\":\"e\"", "\"end\":null"), ProtocolErrorCode.MALFORMED_MESSAGE, null)
@@ -267,7 +268,7 @@ class ProtocolCodecTest {
     @Test
     fun unsupportedVersionsHaveTheirOwnErrorAndKeepValidCorrelation() {
         assertDecodeError(frame("ping", version = "1"), ProtocolErrorCode.UNSUPPORTED_VERSION)
-        assertDecodeError(frame("new_type", version = "6"), ProtocolErrorCode.UNSUPPORTED_VERSION)
+        assertDecodeError(frame("new_type", version = "7"), ProtocolErrorCode.UNSUPPORTED_VERSION)
         assertDecodeError(frame("server_handshake", """{"selectedVersion":1}"""), ProtocolErrorCode.UNSUPPORTED_VERSION)
         assertFailsWith<IllegalArgumentException> { ProtocolCodec.encode(ProtocolEnvelope(Ping, requestId, 1)) }
         assertFailsWith<IllegalArgumentException> { ProtocolCodec.encode(correlated(ServerHandshake(1))) }

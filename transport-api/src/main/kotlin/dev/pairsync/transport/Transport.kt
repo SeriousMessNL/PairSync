@@ -9,6 +9,7 @@ import java.net.URI
 import kotlin.time.Duration
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 
 interface Transport {
     /** Cancelling this call during setup closes the partially opened connection. */
@@ -17,6 +18,7 @@ interface Transport {
 
 interface TransportConnection {
     val state: StateFlow<TransportState>
+    val roundTripMillis: Flow<Long> get() = emptyFlow()
 
     /** One consumer. Durable events stay ordered. v5 presence may be coalesced or arrive ahead of a document update. */
     val incoming: Flow<ProtocolEnvelope>

@@ -8,6 +8,8 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.UseSerializers
 
+const val MAX_CHAT_UNITS = 4_000
+
 @Serializable
 @SerialName("chat_submit")
 data class ChatSubmit(val sessionId: SessionId, val text: String) : CorrelatedMessage {

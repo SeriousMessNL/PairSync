@@ -18,6 +18,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.sync.Semaphore
 
 data class WebSocketTransportConfig(
@@ -64,6 +65,8 @@ private class WebSocketConnection(
 
     private val status = MutableStateFlow<TransportState>(TransportState.Connecting)
     override val state = status.asStateFlow()
+    private val roundTrip = MutableStateFlow<Long?>(null)
+    override val roundTripMillis = roundTrip.filterNotNull()
     private val events = LatestStateMailbox<ParticipantId, ProtocolEnvelope>(config.queueCapacity, 64)
     override val incoming = flow {
         while (true) emit(events.receive() ?: break)
@@ -173,7 +176,9 @@ private class WebSocketConnection(
                         delay(config.heartbeatInterval)
                         if (status.value !is TransportState.Connected) break
                         try {
+                            val started = System.nanoTime()
                             exchange(Ping, config.heartbeatTimeout, heartbeat = true)
+                            roundTrip.value = (System.nanoTime() - started) / 1_000_000
                         } catch (error: TransportException) {
                             if (status.value is TransportState.Closing) break
                             throw error

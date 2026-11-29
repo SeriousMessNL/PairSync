@@ -1,241 +1,312 @@
 package dev.pairsync.plugin.ui
 
+import com.intellij.icons.AllIcons
+import com.intellij.ide.ui.LafManagerListener
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.service
-import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.ui.components.*
 import com.intellij.ui.content.ContentFactory
-import com.intellij.ui.dsl.builder.panel
-import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.util.ui.ColorIcon
+import com.intellij.util.ui.JBUI
+import dev.pairsync.core.model.Participant
 import dev.pairsync.plugin.CollaborationService
+import dev.pairsync.plugin.CollaborationView
+import dev.pairsync.plugin.contrasting
 import dev.pairsync.plugin.participantColor
 import dev.pairsync.plugin.presenceName
-import dev.pairsync.core.model.Participant
-import dev.pairsync.protocol.ProjectEntry
-import dev.pairsync.protocol.ProjectEntryKind
-import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
-import javax.swing.ListSelectionModel
-import javax.swing.DefaultListCellRenderer
-import javax.swing.JList
-import java.awt.event.MouseAdapter
-import java.awt.event.MouseEvent
+import dev.pairsync.plugin.settings.PairSyncConfigurable
+import dev.pairsync.plugin.settings.PairSyncSettings
+import dev.pairsync.plugin.settings.Preferences
+import dev.pairsync.plugin.settings.colorFromHex
+import java.awt.BorderLayout
+import java.awt.CardLayout
+import java.awt.Component
+import java.awt.Font
+import java.awt.event.HierarchyEvent
+import javax.swing.*
 import kotlinx.coroutines.*
-import java.awt.datatransfer.StringSelection
-import javax.swing.JButton
-import javax.swing.JPasswordField
-import com.intellij.util.ui.ColorIcon
+import kotlinx.coroutines.flow.combine
 
 class PairSyncToolWindowFactory : ToolWindowFactory {
-    private data class ParticipantRow(val participant: Participant, val description: String, val canFollow: Boolean)
-
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val service = project.service<CollaborationService>()
-        val relay = JBTextField("ws://127.0.0.1:8080/ws", 16)
-        val name = JBTextField(System.getProperty("user.name", "Developer"), 16)
-        val token = JPasswordField(16)
-        val status = JBLabel()
-        val room = JBLabel()
-        val participants = JBList<ParticipantRow>()
-        participants.name = "PairSync participants"
-        participants.selectionMode = ListSelectionModel.SINGLE_SELECTION
-        participants.cellRenderer = object : DefaultListCellRenderer() {
-            override fun getListCellRendererComponent(list: JList<*>, value: Any?, index: Int,
-                selected: Boolean, focus: Boolean): java.awt.Component {
-                super.getListCellRendererComponent(list, "", index, selected, focus)
-                val row = value as? ParticipantRow ?: return this
-                putClientProperty("html.disable", true)
-                text = row.description
-                icon = ColorIcon(10, participantColor(row.participant, background))
-                return this
-            }
-        }
-        val follow = JButton("Follow participant")
-        val stopFollowing = JButton("Stop following")
-        val document = JBLabel()
-        val create = JButton("Create session")
-        val join = JButton("Join session")
-        val copy = JButton("Copy invitation")
-        val leave = JButton("Leave session")
-        val share = JButton()
-        val includes = JBTextField(16)
-        val destination = JBTextField(16)
-        val publish = JButton("Share project")
-        val initialize = JButton("Initialize workspace")
-        val choose = JButton("Choose directory")
-        val apply = JButton("Apply project changes")
-        val cancel = JButton("Cancel project operation")
-        val open = JButton("Open shared file")
-        val projectStatus = JBTextArea(2, 16).apply {
-            isEditable = false
-            isOpaque = false
-            lineWrap = true
-            wrapStyleWord = true
-            border = null
-        }
-        val manifestLabel = JBLabel()
-        val files = JBList<ProjectEntry>()
-        files.visibleRowCount = 8
-        files.selectionMode = ListSelectionModel.SINGLE_SELECTION
-        files.cellRenderer = object : DefaultListCellRenderer() {
-            override fun getListCellRendererComponent(list: JList<*>, value: Any?, index: Int,
-                selected: Boolean, focus: Boolean): java.awt.Component {
-                super.getListCellRendererComponent(list, value, index, selected, focus)
-                val entry = value as? ProjectEntry
-                text = if (entry == null) "" else {
-                    val suffix = if (entry.kind == ProjectEntryKind.DIRECTORY) "/" else " · ${entry.bytes} bytes"
-                    val sync = service.state.value.documents[entry.path]?.substringAfter(" — ")
-                    entry.path + suffix + (sync?.let { " · $it" } ?: "")
-                }
-                return this
-            }
-        }
-        publish.addActionListener { service.publishProject(includes.text) }
-        initialize.addActionListener {
-            if (destination.text.isNotBlank()) service.initializeWorkspaceAt(destination.text.trim())
-        }
-        choose.addActionListener {
-            val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
-                .withTitle("Choose Empty Workspace Directory")
-            com.intellij.openapi.fileChooser.FileChooser.chooseFile(descriptor, project, null) {
-                destination.text = it.path
-            }
-        }
-        apply.addActionListener { service.applyProjectChanges() }
-        cancel.addActionListener { service.cancelProjectWork() }
-        open.addActionListener { files.selectedValue?.let(service::openProjectEntry) }
-        files.addMouseListener(object : MouseAdapter() {
-            override fun mouseClicked(event: MouseEvent) {
-                if (event.clickCount == 2 && open.isEnabled) open.doClick()
-            }
-        })
-        create.addActionListener { service.connect(relay.text, name.text, null) }
-        join.addActionListener {
-            service.connect(relay.text, name.text, String(token.password))
-            token.text = ""
-        }
-        copy.addActionListener { service.invitation()?.let { CopyPasteManager.getInstance().setContents(StringSelection(it)) } }
-        share.addActionListener { service.shareActive() }
-        leave.addActionListener { service.leave() }
-        follow.addActionListener { participants.selectedValue?.let { service.followParticipant(it.participant.id) } }
-        stopFollowing.addActionListener { service.followParticipant(null) }
-        val form = panel {
-            row { label("Relay URL") }
-            row { cell(relay).resizableColumn().align(AlignX.FILL) }
-            row { label("Display name") }
-            row { cell(name).resizableColumn().align(AlignX.FILL) }
-            row { label("Invitation") }
-            row { cell(token).resizableColumn().align(AlignX.FILL) }
-            row { cell(create); cell(join) }
-            row { cell(copy); cell(leave) }
-            row { cell(status) }
-            row { cell(room) }
-            row { label("Participants") }
-            row { cell(participants).resizableColumn().align(AlignX.FILL) }
-            row { cell(follow); cell(stopFollowing) }
-            row { cell(share) }
-            row { cell(document) }
-            row { label("Include paths (semicolon separated)") }
-            row { cell(includes).resizableColumn().align(AlignX.FILL) }
-            row { cell(publish) }
-            row { cell(manifestLabel) }
-            row { cell(JBScrollPane(files)).resizableColumn().align(AlignX.FILL) }
-            row { cell(open) }
-            row { label("Workspace destination") }
-            row { cell(destination).resizableColumn().align(AlignX.FILL) }
-            row { cell(choose) }
-            row { cell(initialize) }
-            row { cell(apply) }
-            row { cell(cancel) }
-            row { cell(projectStatus).resizableColumn().align(AlignX.FILL) }
-        }
-        val content = ContentFactory.getInstance().createContent(JBScrollPane(form), "", false)
+        val model = ToolWindowView(project, service)
+        val content = ContentFactory.getInstance().createContent(model.component, "", false)
         val ui = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
-        content.setDisposer { ui.cancel() }
-        var shown = emptyList<ProjectEntry>()
-        var shownParticipants = emptyList<ParticipantRow>()
-        fun updateFollow() {
-            val following = service.state.value.following
-            val selected = participants.selectedValue
-            follow.isEnabled = selected?.canFollow == true && selected.participant.id != following
-            stopFollowing.isEnabled = following != null
+        val lifetime = Disposer.newDisposable("PairSync tool window")
+        Disposer.register(lifetime) {
+            ui.cancel()
+            service.setChatReading(false)
         }
-        fun updateOpen() {
-            val state = service.state.value
-            val selected = files.selectedValue
-            open.isEnabled = !state.projectBusy && (state.host || state.workspaceReady) &&
-                selected != null && selected.kind != ProjectEntryKind.DIRECTORY
-        }
-        files.addListSelectionListener { updateOpen() }
-        participants.addListSelectionListener { updateFollow() }
+        content.setDisposer(lifetime)
+        ApplicationManager.getApplication().messageBus.connect(lifetime)
+            .subscribe(LafManagerListener.TOPIC, LafManagerListener { model.themeChanged() })
+        toolWindow.contentManager.addContent(content)
         ui.launch {
-            service.state.collect { state ->
-                create.isEnabled = !state.busy
-                join.isEnabled = !state.busy
-                leave.isEnabled = state.busy
-                share.isEnabled = state.session != null && state.manifest.revision == 0
-                val canPublish = state.host && state.projectProtocol && !state.projectBusy
-                publish.isEnabled = canPublish
-                publish.text = if (state.manifest.revision == 0) "Share project" else "Review and publish project changes"
-                includes.isEnabled = canPublish
-                val canInitialize = !state.host && state.manifest.revision > 0 && !state.workspaceReady && !state.projectBusy
-                initialize.isEnabled = canInitialize
-                destination.isEnabled = canInitialize
-                choose.isEnabled = canInitialize
-                apply.isEnabled = state.workspaceReady && state.workspaceRevision < state.manifest.revision && !state.projectBusy
-                cancel.isEnabled = state.projectBusy && !state.host
-                if (projectStatus.text != state.projectStatus) projectStatus.text = state.projectStatus
-                manifestLabel.text = if (state.manifest.revision > 0) "Shared project · manifest r${state.manifest.revision}" else ""
-                if (shown != state.manifest.entries) {
-                    val selected = files.selectedValue?.fileId
-                    shown = state.manifest.entries
-                    files.setListData(shown.toTypedArray())
-                    files.selectedIndex = shown.indexOfFirst { it.fileId == selected }
-                }
-                files.repaint()
-                updateOpen()
-                copy.isEnabled = state.host
-                share.text = if (state.host) "Share active file" else "Synchronize active file"
-                status.text = state.connection
-                room.text = state.session?.let { "Session ${it.id.value}" } ?: ""
-                val members = state.session?.participants?.values.orEmpty()
-                val duplicateNames = members.groupingBy(::presenceName).eachCount()
-                val rows = members.map { member ->
-                    val active = state.presence[member.id]
-                    val description = buildList {
-                        val displayName = presenceName(member)
-                        add(if ((duplicateNames[displayName] ?: 0) > 1)
-                            "$displayName (${member.colorSlot?.plus(1) ?: member.id.value.toString().take(8)})"
-                        else displayName)
-                        if (member.id == state.session?.hostId) add("Host")
-                        if (member.id == state.selfId) add("You")
-                        add(member.connectionState.name.lowercase().replaceFirstChar(Char::uppercaseChar))
-                        if (state.presenceEnabled) {
-                            if (active == null) add("Unavailable")
-                            else {
-                                add(state.presencePaths[active.documentId] ?: "Shared file")
-                                if (!active.focused) add("Editor unfocused")
-                            }
-                        }
-                        if (member.id == state.following) add("Following")
-                    }.joinToString(" · ")
-                    ParticipantRow(member, description, active != null && member.id != state.selfId &&
-                        state.presencePaths.containsKey(active.documentId))
-                }
-                if (shownParticipants != rows) {
-                    val selected = participants.selectedValue?.participant?.id
-                    shownParticipants = rows
-                    participants.setListData(rows.toTypedArray())
-                    participants.selectedIndex = rows.indexOfFirst { it.participant.id == selected }
-                }
-                follow.isVisible = state.presenceEnabled
-                stopFollowing.isVisible = state.presenceEnabled
-                updateFollow()
-                document.text = state.document
+            service.state.combine(PairSyncSettings.get().changes, ::Pair).collect { (state, preferences) ->
+                model.render(state, preferences)
             }
         }
-        toolWindow.contentManager.addContent(content)
+    }
+}
+
+private class ToolWindowView(project: Project, private val service: CollaborationService) {
+    private var state = CollaborationView()
+    private var settings = PairSyncSettings.get().getState()
+    private val relay = JBTextField(settings.relayUrl, 14).apply { name = "PairSync relay URL" }
+    private val name = JBTextField(settings.name(), 14).apply { name = "PairSync display name" }
+    private val invitation = JPasswordField(14).apply {
+        name = "PairSync invitation"
+        accessibleContext.accessibleName = "Invitation token"
+    }
+    private val welcomeTitle = plainLabel("Code together.").apply {
+        font = font.deriveFont(Font.BOLD, font.size2D + JBUI.scale(6))
+    }
+    private val welcome = JBTextArea("Share a project, edit files together, and stay in touch while you code.", 2, 14).apply {
+        isEditable = false
+        isOpaque = false
+        lineWrap = true
+        wrapStyleWord = true
+        border = null
+        isFocusable = false
+        font = com.intellij.util.ui.UIUtil.getLabelFont()
+    }
+    private val options = JCheckBox("Session options")
+    private val invitationRow = column(fieldLabel("Invitation token", invitation), invitation).apply { isVisible = false }
+    private val connectOptions = column(fieldLabel("Display name", name), name, fieldLabel("Relay URL", relay), relay).apply {
+        isVisible = false
+    }
+    private val create = actionButton("Create session") { service.connect(relay.text, name.text, null) }
+    private val join = actionButton("Join session") {
+        val token = invitation.password
+        try {
+            if (token.isEmpty()) {
+                invitationRow.isVisible = true
+                invitation.requestFocusInWindow()
+            } else {
+                service.connect(relay.text, name.text, String(token))
+                invitation.text = ""
+            }
+        } finally {
+            token.fill('\u0000')
+        }
+    }
+    private val cancelConnection = actionButton("Cancel connection", service::leave)
+
+    private val participantPanel = ParticipantsPanel(service)
+    private val files = PairSyncFilesPanel(project, service)
+    private val chat = PairSyncChatPanel(service)
+    private val tabs = JBTabbedPane().apply {
+        name = "PairSync navigation"
+        addTab("Session", participantPanel.component)
+        addTab("Files", files.component)
+        addTab("Chat", chat.component)
+    }
+    private val overview = plainLabel()
+    private val connection = plainLabel()
+    private val copy = actionButton("Copy invitation", service::copyInvitation)
+    private val leave = actionButton("Leave session", service::leave)
+    private val footer = plainLabel()
+    private val brand = JBLabel("PairSync", PairSyncIcons.logo, SwingConstants.LEADING).apply {
+        font = font.deriveFont(Font.BOLD)
+    }
+    private val cards = CardLayout()
+    private val body = JPanel(cards).apply {
+        val start = column(verticalGap(8), welcomeTitle, verticalGap(4), welcome, verticalGap(10),
+            row(create, join), options, connectOptions, invitationRow, cancelConnection)
+        val landing = JPanel(BorderLayout()).apply { add(start, BorderLayout.NORTH) }
+        add(JBScrollPane(landing).apply {
+            border = null
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+        }, "start")
+        add(section(column(overview, connection, row(copy, leave)), tabs), "active")
+    }
+    val component: JComponent
+
+    init {
+        fun openSettings() = ShowSettingsUtil.getInstance().showSettingsDialog(project, PairSyncConfigurable::class.java)
+        val gear = JButton(AllIcons.General.Settings).apply {
+            toolTipText = "PairSync settings"
+            accessibleContext.accessibleName = "PairSync settings"
+            preferredSize = java.awt.Dimension(JBUI.scale(28), preferredSize.height)
+            addActionListener { openSettings() }
+        }
+        val more = JButton("…").apply {
+            toolTipText = "More PairSync actions"
+            accessibleContext.accessibleName = "More PairSync actions"
+            preferredSize = java.awt.Dimension(JBUI.scale(28), preferredSize.height)
+            addActionListener {
+                JPopupMenu().apply {
+                    fun item(title: String, enabled: Boolean = true, action: () -> Unit) {
+                        add(JMenuItem(title).apply { isEnabled = enabled; addActionListener { action() } })
+                    }
+                    item("Settings", action = ::openSettings)
+                    item("Copy invitation", state.host, service::copyInvitation)
+                    item("Leave session", state.busy, service::leave)
+                    item("Stop following", state.following != null) { service.followParticipant(null) }
+                }.show(this, 0, height)
+            }
+        }
+        val header = JPanel(BorderLayout()).apply {
+            add(brand, BorderLayout.WEST)
+            add(row(gear, more), BorderLayout.EAST)
+        }
+        component = section(header, body, footer).apply { name = "PairSync tool window" }
+        options.addActionListener { connectOptions.isVisible = options.isSelected }
+        tabs.addChangeListener { updateReading() }
+        tabs.addHierarchyListener {
+            if (it.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L) updateReading()
+        }
+        render(state, settings)
+    }
+
+    fun themeChanged() = render(state, settings, true)
+
+    fun render(next: CollaborationView, preferences: Preferences, themeChanged: Boolean = false) {
+        if (preferences.relayUrl != settings.relayUrl) relay.text = preferences.relayUrl
+        if (preferences.displayName != settings.displayName) name.text = preferences.name()
+        settings = preferences
+        if (state.session?.id != next.session?.id) tabs.selectedIndex = 0
+        state = next
+        val connected = next.session != null
+        cards.show(body, if (connected) "active" else "start")
+        component.border = JBUI.Borders.empty(densityGap(preferences.density))
+        for (label in listOf(brand, welcomeTitle)) {
+            label.foreground = contrasting(colorFromHex(settings.accent), component.background, 4.5)
+        }
+        create.isEnabled = !next.busy
+        join.isEnabled = !next.busy
+        cancelConnection.isVisible = next.busy && !connected
+        copy.isVisible = next.host
+        copy.isEnabled = next.host && connected
+        leave.isEnabled = next.busy
+        overview.text = next.projectName
+        val members = next.session?.participants?.size ?: 0
+        val role = if (next.host) "Hosting" else "Participating"
+        val metric = next.latencyMillis?.let { " · $it ms" }.orEmpty()
+        connection.text = "$role · $members participant${if (members == 1) "" else "s"}$metric"
+        connection.icon = ColorIcon(8, contrasting(colorFromHex(settings.second), connection.background))
+        footer.text = next.syncSummary()
+        footer.toolTipText = footer.text
+        participantPanel.render(next, settings)
+        files.render(next)
+        chat.render(next, settings, themeChanged)
+        tabs.setTitleAt(2, if (settings.chatUnread && next.chat.unread > 0) "Chat (${next.chat.unread})" else "Chat")
+        updateReading()
+    }
+
+    private fun updateReading() = service.setChatReading(state.session != null && tabs.selectedIndex == 2 && tabs.isShowing)
+}
+
+private class ParticipantsPanel(private val service: CollaborationService) {
+    private data class ParticipantRow(val participant: Participant, val title: String, val detail: String,
+        val canFollow: Boolean, val own: Boolean)
+
+    private var settings = Preferences()
+    private var state = CollaborationView()
+    private var shown = emptyList<ParticipantRow>()
+    private val people = object : JBList<ParticipantRow>() {
+        override fun getToolTipText(event: java.awt.event.MouseEvent): String? {
+            val index = locationToIndex(event.point)
+            if (index < 0 || getCellBounds(index, index)?.contains(event.point) != true) return null
+            val row = model.getElementAt(index)
+            return "Participant · ${row.title} · ${row.detail}"
+        }
+    }.apply {
+        name = "PairSync participants"
+        toolTipText = ""
+        accessibleContext.accessibleName = "Session participants"
+        selectionMode = ListSelectionModel.SINGLE_SELECTION
+    }
+    private val heading = plainLabel("Participants")
+    private val follow = actionButton("Follow participant") {
+        people.selectedValue?.let { service.followParticipant(it.participant.id) }
+    }
+    private val stop = actionButton("Stop following") { service.followParticipant(null) }
+    val component = section(heading, JBScrollPane(people), column(follow, stop))
+
+    init {
+        people.cellRenderer = object : ListCellRenderer<ParticipantRow> {
+            private val title = plainLabel()
+            private val detail = plainLabel()
+            private val avatar = plainLabel()
+            private val panel = JPanel(BorderLayout(JBUI.scale(7), 0)).apply {
+                add(avatar, BorderLayout.WEST)
+                add(column(title, detail), BorderLayout.CENTER)
+            }
+
+            override fun getListCellRendererComponent(list: JList<out ParticipantRow>, row: ParticipantRow, index: Int,
+                selected: Boolean, focused: Boolean): Component {
+                panel.background = if (selected) list.selectionBackground else list.background
+                val fg = if (selected) list.selectionForeground else list.foreground
+                title.text = row.title
+                title.foreground = fg
+                detail.text = row.detail
+                detail.foreground = fg
+                detail.font = list.font.deriveFont((list.font.size2D - 1f).coerceAtLeast(9f))
+                val color = participantColor(row.participant, panel.background, settings, row.own)
+                avatar.icon = if (settings.avatars) AvatarIcon(initials(row.participant.displayName), color)
+                    else ColorIcon(JBUI.scale(8), color)
+                panel.border = if (focused) UIManager.getBorder("List.focusCellHighlightBorder")
+                    else JBUI.Borders.empty(densityGap(settings.density) / 2, 5)
+                panel.accessibleContext.accessibleName = "${row.title}, ${row.detail}"
+                return panel
+            }
+        }
+        people.addListSelectionListener { updateButtons() }
+    }
+
+    fun render(next: CollaborationView, preferences: Preferences) {
+        state = next
+        val sizeChanged = settings.density != preferences.density || settings.avatars != preferences.avatars
+        settings = preferences
+        val members = next.session?.participants?.values.orEmpty()
+        val duplicate = members.groupingBy(::presenceName).eachCount()
+        val rows = members.map { member ->
+            val name = presenceName(member)
+            val own = member.id == next.selfId
+            val title = buildList {
+                add(if ((duplicate[name] ?: 0) > 1) "$name (${member.colorSlot?.plus(1) ?: member.id.value.toString().take(8)})" else name)
+                if (member.id == next.session?.hostId) add("Host")
+                if (own) add("You")
+            }.joinToString(" · ")
+            val active = next.presence[member.id]
+            val detail = buildList {
+                add(member.connectionState.name.lowercase().replaceFirstChar(Char::uppercaseChar))
+                if (next.presenceEnabled) {
+                    if (active == null) add("Unavailable")
+                    else {
+                        if (settings.showActiveFile) add(next.presencePaths[active.documentId] ?: "Shared file")
+                        if (!active.focused) add("Unfocused")
+                    }
+                }
+                if (member.id == next.following) add("Following")
+            }.joinToString(" · ")
+            ParticipantRow(member, title, detail, active != null && !own && next.presencePaths.containsKey(active.documentId), own)
+        }
+        if (shown != rows || sizeChanged) {
+            val selected = people.selectedValue?.participant?.id
+            shown = rows
+            people.setListData(rows.toTypedArray())
+            people.selectedIndex = rows.indexOfFirst { it.participant.id == selected }
+        }
+        people.repaint()
+        heading.text = next.following?.let { id -> members.firstOrNull { it.id == id }?.let { "Following ${presenceName(it)}" } }
+            ?: "Participants"
+        updateButtons()
+    }
+
+    private fun updateButtons() {
+        val selected = people.selectedValue
+        follow.isVisible = state.presenceEnabled
+        stop.isVisible = state.presenceEnabled && state.following != null
+        follow.isEnabled = selected?.canFollow == true && selected.participant.id != state.following
+        stop.isEnabled = state.following != null
     }
 }

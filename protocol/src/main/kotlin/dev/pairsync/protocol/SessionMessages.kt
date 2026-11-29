@@ -28,9 +28,11 @@ data class CreateSessionResponse(
     val session: Session,
     val selfId: ParticipantId,
     val invitationToken: InvitationToken,
+    val projectName: String? = null,
 ) : CorrelatedMessage {
     init {
         require(selfId == session.hostId) { "selfId must be the new session host" }
+        require(projectName == null || projectName.isNotBlank() && projectName.length <= 80)
     }
 }
 
@@ -40,9 +42,10 @@ data class JoinSessionRequest(val sessionId: SessionId, val invitationToken: Inv
 
 @Serializable
 @SerialName("join_session_response")
-data class JoinSessionResponse(val session: Session, val selfId: ParticipantId) : CorrelatedMessage {
+data class JoinSessionResponse(val session: Session, val selfId: ParticipantId, val projectName: String? = null) : CorrelatedMessage {
     init {
         require(session.hasParticipant(selfId)) { "selfId must be in the session" }
+        require(projectName == null || projectName.isNotBlank() && projectName.length <= 80)
     }
 }
 

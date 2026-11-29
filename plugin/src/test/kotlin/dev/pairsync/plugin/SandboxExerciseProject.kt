@@ -9,7 +9,6 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.wm.ToolWindowManager
-import com.intellij.ui.components.JBList
 import com.intellij.ui.components.JBTextField
 import dev.pairsync.protocol.ProjectEntry
 import kotlinx.coroutines.*
@@ -23,6 +22,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 import javax.swing.JButton
 import javax.swing.JPasswordField
+import javax.swing.JTabbedPane
+import javax.swing.JTree
+import javax.swing.tree.DefaultMutableTreeNode
+import javax.swing.tree.TreePath
 import javax.swing.Timer
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -31,10 +34,18 @@ import kotlin.time.Duration.Companion.seconds
 class SandboxExerciseProject : ProjectActivity {
     override suspend fun execute(project: Project) {
         val presenceRole = System.getProperty("pairsync.presenceExercise")
-        val role = presenceRole ?: System.getProperty("pairsync.projectExercise") ?: return
+        val uiRole = System.getProperty("pairsync.uiExercise")
+        val restartRole = System.getProperty("pairsync.uiRestart")
+        val role = presenceRole ?: uiRole ?: restartRole ?: System.getProperty("pairsync.projectExercise") ?: return
         val lobby = Path.of(checkNotNull(project.basePath))
         if (lobby.fileName.toString() != "rust-project" || lobby.parent.fileName.toString() != role) return
         val exchange = lobby.parent.parent
+        if (restartRole != null) {
+            val value = dev.pairsync.plugin.settings.PairSyncSettings.get().getState()
+            check(value.accent == "#6168DB" && value.cursorThickness == 5 && value.selectionOpacity == 55)
+            withContext(Dispatchers.IO) { Files.writeString(exchange.resolve("$role-restart-passed"), "restored IDE settings") }
+            return
+        }
         val host = role == "A"
         val peer = if (host) "B" else "A"
         val root = if (host) lobby else lobby.parent.resolve("workspace")
@@ -53,12 +64,21 @@ class SandboxExerciseProject : ProjectActivity {
         try {
             withTimeout(5.minutes) {
                 withContext(Dispatchers.EDT) {
+                    val ui = if (uiRole != null) SandboxExerciseUi(project, service, exchange, role) else null
+                    ui?.configureTheme()
                     val window = checkNotNull(ToolWindowManager.getInstance(project).getToolWindow("PairSync"))
                     window.show()
                     while (window.contentManager.contentCount == 0) delay(100)
                     val form = window.contentManager.getContent(0)!!.component
+                    ui?.disconnected(window, form)
                     suspend fun click(text: String) {
                         stage = text
+                        val nav = controls(form).filterIsInstance<JTabbedPane>().first { it.name == "PairSync navigation" }
+                        when (text) {
+                            "Share project", "Review and publish project changes", "Initialize workspace",
+                            "Apply project changes", "Open shared file" -> nav.selectedIndex = 1
+                            "Follow participant", "Stop following" -> nav.selectedIndex = 0
+                        }
                         while (true) {
                             val button = controls(form).filterIsInstance<JButton>().firstOrNull { it.text == text && it.isEnabled }
                             if (button != null && Window.getWindows().filterIsInstance<Dialog>().none { it.isShowing && it.isModal }) {
@@ -80,12 +100,13 @@ class SandboxExerciseProject : ProjectActivity {
                         }
                     }
                     suspend fun open(path: String, revision: Int): com.intellij.openapi.editor.Document {
-                        val list = controls(form).filterIsInstance<JBList<*>>().first {
-                            (0 until it.model.size).any { i -> it.model.getElementAt(i) is ProjectEntry }
-                        }
-                        list.selectedIndex = (0 until list.model.size).first {
-                            (list.model.getElementAt(it) as ProjectEntry).path == path
-                        }
+                        val tree = controls(form).filterIsInstance<JTree>().first { it.name == "PairSync manifest" }
+                        val rootNode = tree.model.root as DefaultMutableTreeNode
+                        val node = rootNode.depthFirstEnumeration().asSequence().filterIsInstance<DefaultMutableTreeNode>()
+                            .first { (it.userObject as? ProjectEntry)?.path == path }
+                        val selected = TreePath(node.path)
+                        tree.selectionPath = selected
+                        tree.scrollPathToVisible(selected)
                         click("Open shared file")
                         ready(path, revision)
                         return checkNotNull(documents.getDocument(vfs(path)))
@@ -149,7 +170,8 @@ class SandboxExerciseProject : ProjectActivity {
                         controls(form).filterIsInstance<JPasswordField>().single().text = invitation
                         mark("invitation-read")
                         click("Join session")
-                        controls(form).filterIsInstance<JBTextField>().last().text = root.toString()
+                        controls(form).filterIsInstance<JBTextField>()
+                            .first { it.name == "PairSync workspace destination" }.text = root.toString()
                         click("Initialize workspace")
                         while (!service.state.value.workspaceReady) delay(100)
                         check(withContext(Dispatchers.IO) {
@@ -162,6 +184,13 @@ class SandboxExerciseProject : ProjectActivity {
                     }
                     val firstDoc = open(main, 0)
                     val secondDoc = open(second, 0)
+                    if (ui != null) {
+                        open(main, 0)
+                        while (editorManager.selectedFiles.firstOrNull() != vfs(main)) delay(50)
+                        ui.exercise(window, form, ::mark, ::waitFor) { stage = it }
+                        if (!host) mark("passed")
+                        return@withContext
+                    }
                     if (presenceRole != null) {
                         open(main, 0)
                         while (editorManager.selectedFiles.firstOrNull() != vfs(main)) delay(50)
@@ -219,6 +248,7 @@ class SandboxExerciseProject : ProjectActivity {
                 }
             }
         } catch (error: Throwable) {
+            if (uiRole != null && host && project.isDisposed && error is CancellationException) return
             withContext(NonCancellable + Dispatchers.IO) {
                 val view = service.state.value
                 Files.writeString(exchange.resolve("$role-failed"),

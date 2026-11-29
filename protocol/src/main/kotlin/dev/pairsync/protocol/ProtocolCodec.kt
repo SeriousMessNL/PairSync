@@ -86,6 +86,10 @@ object ProtocolCodec {
                 throw unsupportedVersion(requestId)
             }
             require(envelope.keys.all { it in envelopeFields })
+            if (version < ProtocolVersion.PROJECT_NAME &&
+                type.content in setOf("create_session_response", "join_session_response")) {
+                require("projectName" !in payload)
+            }
             if (version == 2) {
                 // The v2 schema also rejects the new member names when explicitly null or empty.
                 when (type.content) {

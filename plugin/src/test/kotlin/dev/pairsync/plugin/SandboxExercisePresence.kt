@@ -59,7 +59,7 @@ internal class SandboxExercisePresence(
             waitFor("cursor-painted")
             stage("rendering the multiline selection")
             until { selections(editor).any { it.startOffset == start && it.endOffset == end } }
-            val tint = Color(color.red, color.green, color.blue, 62)
+            val tint = Color(color.red, color.green, color.blue, 64)
             val background = editor.colorsScheme.defaultBackground
             val blended = Color(
                 (tint.red * tint.alpha + background.red * (255 - tint.alpha)) / 255,

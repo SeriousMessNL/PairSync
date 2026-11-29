@@ -20,6 +20,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import javax.swing.JButton
 import javax.swing.JPasswordField
+import javax.swing.JTabbedPane
 import kotlin.time.Duration.Companion.minutes
 
 /** Optional test plugin installed only in fresh demo sandboxes. Drives production tool window actions. */
@@ -54,6 +55,9 @@ class SandboxExercise : ProjectActivity {
                     }
                     suspend fun click(text: String) {
                         stage = text
+                        if (text == "Share active file" || text == "Synchronize active file") {
+                            controls(form).filterIsInstance<JTabbedPane>().first { it.name == "PairSync navigation" }.selectedIndex = 1
+                        }
                         while (true) {
                             val button = controls(form).filterIsInstance<JButton>().firstOrNull { it.text == text && it.isEnabled }
                             if (button != null) {

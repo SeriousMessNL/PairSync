@@ -7,12 +7,22 @@
     <description>Free, open-source, real-time collaborative coding for JetBrains IDEs.</description>
     <depends>com.intellij.modules.platform</depends>
     <actions>
-        <action class="dev.pairsync.plugin.actions.PairSyncAction" id="PairSync.ShowInfo" text="PairSync"
-        description="Show PairSync information">
-        <add-to-group group-id="ToolsMenu" anchor="last"/>
-    </action>
-</actions>
+        <group id="PairSync.Actions" text="PairSync" popup="true" icon="/icons/branch.svg">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action class="dev.pairsync.plugin.actions.PairSyncAction" id="PairSync.ShowInfo" text="Open PairSync"/>
+            <action class="dev.pairsync.plugin.actions.PairSyncSettingsAction" id="PairSync.Settings" text="PairSync Settings"/>
+            <separator/>
+            <action class="dev.pairsync.plugin.actions.CopyInvitationAction" id="PairSync.CopyInvitation" text="Copy PairSync Invitation"/>
+            <action class="dev.pairsync.plugin.actions.StopFollowingAction" id="PairSync.StopFollowing" text="Stop Following Participant"/>
+            <action class="dev.pairsync.plugin.actions.LeaveSessionAction" id="PairSync.Leave" text="Leave PairSync Session"/>
+        </group>
+    </actions>
     <extensions defaultExtensionNs="com.intellij">
-        <toolWindow factoryClass="dev.pairsync.plugin.ui.PairSyncToolWindowFactory" id="PairSync" anchor="right"></toolWindow>
+        <toolWindow factoryClass="dev.pairsync.plugin.ui.PairSyncToolWindowFactory" id="PairSync" anchor="right" icon="/icons/branch.svg"/>
+        <projectConfigurable parentId="tools" id="dev.pairsync.settings" displayName="PairSync"
+                             instance="dev.pairsync.plugin.settings.PairSyncConfigurable"/>
+        <statusBarWidgetFactory id="PairSync" implementation="dev.pairsync.plugin.ui.PairSyncStatusBarFactory"/>
+        <notificationGroup id="PairSync Chat" displayType="BALLOON" isLogByDefault="false"/>
+        <ide.dynamicPluginVetoer implementation="dev.pairsync.plugin.SessionUnloadVetoer"/>
     </extensions>
 </idea-plugin>

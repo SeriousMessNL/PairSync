@@ -16,6 +16,7 @@ import dev.pairsync.core.model.ParticipantId
 import dev.pairsync.core.model.Session
 import dev.pairsync.protocol.ActiveDocumentPresence
 import dev.pairsync.protocol.PresenceUpdated
+import dev.pairsync.plugin.settings.Preferences
 import java.awt.KeyboardFocusManager
 import javax.swing.SwingUtilities
 
@@ -92,7 +93,7 @@ internal class EditorPresence(private val project: Project, private val selfId: 
         return local
     }
 
-    fun render(session: Session) {
+    fun render(session: Session, settings: Preferences = Preferences()) {
         val desired = mutableMapOf<Editor, List<ParticipantEditorPresence>>()
         val activeByDocument = remote.values.filter { it.active != null }.groupBy { it.active?.documentId }
         for ((id, attached) in documents) {
@@ -107,7 +108,7 @@ internal class EditorPresence(private val project: Project, private val selfId: 
                 if (editor.editorKind == EditorKind.MAIN_EDITOR && !editor.isDisposed) desired[editor] = participants
             }
         }
-        markup.render(desired)
+        markup.render(desired, settings)
     }
 
     fun follow(id: ParticipantId?) {
@@ -115,7 +116,7 @@ internal class EditorPresence(private val project: Project, private val selfId: 
         lastScroll = null
     }
 
-    fun scrollToTarget(active: ActiveDocumentPresence) {
+    fun scrollToTarget(active: ActiveDocumentPresence, center: Boolean = false) {
         val target = following ?: return
         val attached = documents[active.documentId] ?: return
         val editor = FileEditorManager.getInstance(project).selectedTextEditor ?: return
@@ -123,7 +124,7 @@ internal class EditorPresence(private val project: Project, private val selfId: 
         val offset = attached.resolve(target, active).firstOrNull()?.offset ?: return
         val key = active.documentId to offset
         if (key != lastScroll) {
-            editor.scrollingModel.scrollTo(editor.offsetToLogicalPosition(offset), ScrollType.RELATIVE)
+            editor.scrollingModel.scrollTo(editor.offsetToLogicalPosition(offset), if (center) ScrollType.CENTER else ScrollType.RELATIVE)
             lastScroll = key
         }
     }

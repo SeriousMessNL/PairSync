@@ -21,6 +21,9 @@ import kotlin.io.path.useLines
 
 internal fun newFileId(): String = UUID.randomUUID().toString()
 
+internal fun isSharingExcluded(path: String, exclusions: Set<String>) =
+    exclusions.any { path.equals(it, ignoreCase = true) || path.startsWith("$it/", ignoreCase = true) }
+
 internal fun sha256(bytes: ByteArray): String = hex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
 private fun hex(bytes: ByteArray): String = HexFormat.of().formatHex(bytes)
@@ -87,6 +90,7 @@ internal data class ProjectSnapshot(
 internal suspend fun scanProject(root: Path, includes: Set<String>, previous: ProjectSnapshot?,
     knownPaths: Map<String, String> = emptyMap(),
     legacyIds: Map<String, dev.pairsync.core.model.DocumentId> = emptyMap(),
+    excludedPaths: Set<String> = emptySet(),
 ): ProjectSnapshot {
     require(safeExisting(root).isDirectory)
     includes.forEach { validateProjectPath(it) }
@@ -117,7 +121,7 @@ internal suspend fun scanProject(root: Path, includes: Set<String>, previous: Pr
                 require(++visited <= 10_000) { "Project scan limit reached. Select a smaller set of paths." }
                 val name = child.fileName.toString()
                 val path = if (prefix.isEmpty()) name else "$prefix/$name"
-                if (excluded(name) || includes.isNotEmpty() && includes.none {
+                if (excluded(name) || isSharingExcluded(path, excludedPaths) || includes.isNotEmpty() && includes.none {
                         path == it || path.startsWith("$it/") || it.startsWith("$path/")
                     }
                 ) continue
