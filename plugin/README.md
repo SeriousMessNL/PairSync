@@ -11,6 +11,28 @@
 
 PairSync opens individual files from the destination in the existing IDE window. Opening or importing the downloaded directory as a separate RustRover project is an explicit IDE action subject to normal project trust. The collaboration session belongs to the window where you joined it.
 
+## Cursors, selections and following
+
+In a v5 room, PairSync shows each participant's connection state, color and active collaborative file. It marks participants who have no available shared editor and distinguishes an unfocused editor from an unavailable one. In an attached editor, you see remote carets and translucent selections in each split. Overlapping remote selections blend their colors. The first caret displays the participant's name in an inline label. PairSync publishes the primary caret and up to seven secondary carets.
+
+Select a participant and choose **Follow participant** to open their shared file and scroll to their primary caret. **Stop following** ends the action, as does departure or loss of the target's shared editor. Following uses the guest's installed workspace, or files already attached in an explicitly selected single-file session. It waits for the visible history to catch up and preserves the local caret and selection. An unsaved divergent document blocks a follow-triggered attachment. Existing-copy rooms can display an unknown file as **Shared file** until the local user attaches their copy. Older rooms continue to synchronize with their negotiated protocol.
+
+PairSync samples the selected editor every 50 ms (up to 20 updates per second). That interval keeps navigation responsive and coalesces bursts of caret, selection and focus changes. Identical samples reuse their anchors and are sent every five seconds to recover a final state dropped by rate limiting. The client uses one pending outgoing presence value and a bounded incoming map. The relay uses one pending state per remote participant per receiving connection and gives reliable traffic priority. Presence is transient and ends with the session.
+
+### Automated two-process presence exercise
+
+Build the distributable, the optional exercise helper and the relay. Start the relay as described below, then run these commands from the repository root.
+
+```powershell
+.\gradlew.bat :plugin:buildPlugin :plugin:sandboxExercise :relay-server:installDist
+$run = Join-Path $env:TEMP ("PairSync-presence-" + [guid]::NewGuid())
+powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\demo.ps1 A -SandboxRoot $run -PresenceExercise
+powershell -NoProfile -ExecutionPolicy Bypass -File .\plugin\demo.ps1 B -SandboxRoot $run -PresenceExercise
+Get-ChildItem $run -File
+```
+
+The exercise creates a shared project in two independent IDE processes, drives the follow buttons and verifies the viewport and local caret. It asserts the cursor and selection ranges and saves painted editor images as `B-caret.png` in a dark editor scheme and `A-selection.png` in a light editor scheme. It also exercises an insertion before the cursor, switching active files, stopping follow and session cleanup. Both processes produce a `*-passed` marker on success or a `*-failed` marker with the failing step.
+
 ### Project synchronization limits
 
 - Each manifest has at most 384 entries and 32 MiB of file data. Files larger than 4 MiB are omitted. Relative paths are limited to 180 UTF-16 code units and must use names safe on Windows. Collaborative text is restricted to recognized UTF-8 file types up to 96 KiB on disk at publication. The default relay retains 16 CRDT histories per room and the client attaches up to 16 documents at once.
@@ -96,6 +118,7 @@ The Windows exercise passed on RustRover build 263.7307.313 with separate IDE pr
 - File selection resolves real paths and requires an existing regular file beneath the real project root. Both participants derive the document UUID from the same UTF-8 relative path. This lets a guest explicitly select a file without an extra discovery protocol or a network-supplied filesystem path.
 - The host first subscribes. Only a missing document permits initialization, and the relay enforces single genesis. Editing continues locally during loading. The initial comparison uses the current document, including unsaved text, and rechecks it after a confirmation dialog.
 - The binding attaches one listener to the platform Document shared by all editor splits. It keeps an Automerge fork of the displayed history. Every local event checks the old range and resulting text, splices the displayed fork at UTF-16 offsets, then merges that exact binary change into the network replica's outbox. A queued repaint cannot redirect an edit to a different character.
+- Presence captures native Automerge cursor strings and change heads from the displayed fork. Each receiving split uses the same displayed history and waits until it contains those heads. IntelliJ uses UTF-16 offsets and Automerge uses Unicode code points. The adapter validates and converts boundaries in both directions. Interior cursors use Automerge's default after affinity and deleted anchors use its native lookup behavior. The serialized native end cursor handles EOF and empty files. Positions that cannot be resolved are hidden. Carets use inline inlays and selections use editor-scoped markup below the local selection layer.
 - A conflated signal wakes a background flush worker. The session layer sequences updates, detects gaps, reconciles checkpoints and recognizes echoes. Painting a remote revision uses an EDT write command and a common-prefix/suffix replacement. A listener guard suppresses feedback. IntelliJ range markers track unaffected carets and selections. Disjoint changes can span one replacement and move intermediate carets.
 - Remote replacements disable undo recording and install a non-undoable boundary. Local undo/redo events synchronize like other edits until a remote replacement invalidates the old offsets. CRDT-aware selective undo across collaborators is outside this milestone.
 - The binding accepts editor-generated changes, including paste, indent and formatting. Unsupported Unicode, carriage returns in remote materializations, mismatched state and resource limits stop normal editing synchronization with a status message. Edits in the local document survive detachment. A lost connection ends collaboration. Rejoin and explicitly reconcile differing local text.

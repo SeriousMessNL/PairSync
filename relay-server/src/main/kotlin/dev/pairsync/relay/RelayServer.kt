@@ -103,7 +103,8 @@ private suspend fun handleConnection(
             }
             val writer = launch {
                 try {
-                    for (bytes in peer.outgoing) {
+                    while (true) {
+                        val bytes = peer.outgoing.receive() ?: break
                         val sent = withTimeoutOrNull(config.ioTimeout) {
                             socket.send(Frame.Text(true, bytes))
                             socket.flush()
@@ -127,7 +128,7 @@ private suspend fun handleConnection(
         }
     } finally {
         registry.disconnect(peer)
-        peer.outgoing.cancel()
+        peer.outgoing.reliable.cancel()
     }
 }
 

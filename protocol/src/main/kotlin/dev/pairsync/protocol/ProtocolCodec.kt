@@ -49,6 +49,8 @@ object ProtocolCodec {
             is ClientHandshake -> original.copy(supportedVersions = original.supportedVersions.toList())
             is ProtocolError -> original.copy(supportedVersions = original.supportedVersions?.toList())
             is DocumentSnapshot -> original.copy(updates = original.updates.toList())
+            is PresenceUpdate -> original.copy(active = original.active?.let(::copyPresence))
+            is PresenceUpdated -> original.copy(active = original.active?.let(::copyPresence))
             is ServerHandshake -> {
                 require(original.selectedVersion in ProtocolVersion.supportedVersions) { "Unsupported selected version" }
                 original
@@ -111,10 +113,14 @@ object ProtocolCodec {
     private fun JsonObject.getValueOrThrow(name: String) =
         this[name] ?: throw SerializationException("Missing envelope field")
 
+    private fun copyPresence(active: ActiveDocumentPresence) =
+        active.copy(heads = active.heads.toList(), carets = active.carets.toList())
+
     private fun unsupportedVersion(requestId: RequestId?) =
         ProtocolDecodeException(ProtocolErrorCode.UNSUPPORTED_VERSION, requestId, "Unsupported protocol version")
 
     private fun supportsEnvelope(version: Int, type: String): Boolean =
-        (version in ProtocolVersion.supportedVersions && (!type.startsWith("project_") || version >= 4)) ||
+        (version in ProtocolVersion.supportedVersions && (!type.startsWith("project_") || version >= 4) &&
+            (!type.startsWith("presence_") || version >= ProtocolVersion.PRESENCE)) ||
             (version == ProtocolVersion.BOOTSTRAP && type in bootstrapTypes)
 }

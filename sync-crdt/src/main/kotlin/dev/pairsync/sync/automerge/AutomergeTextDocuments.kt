@@ -7,6 +7,7 @@ import java.util.HexFormat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.automerge.AmValue
+import org.automerge.Cursor
 import org.automerge.Document
 import org.automerge.ObjectId
 import org.automerge.ObjectType
@@ -143,7 +144,7 @@ private class Replica(
     chunks: List<ChangeChunk>,
     private val limits: ReplicaLimits,
     origin: ChangeOrigin,
-) : TextDocument {
+) : TextDocument, RelativeTextPositions {
     private val history = chunks.associateByTo(linkedMapOf(), ChangeChunk::hash)
     private var historySize = chunks.sumOf { it.bytes.size }
     private val pending = linkedMapOf<String, ChangeChunk>()
@@ -160,6 +161,40 @@ private class Replica(
     }
 
     private fun requireOpen() = check(current.value.state != ReplicaState.CLOSED) { "Document is closed" }
+
+    @Synchronized
+    override fun positionHeads(): List<String> = withNativeLoader {
+        requireOpen()
+        doc.headHashes().sorted()
+    }
+
+    @Synchronized
+    override fun containsPositionHeads(heads: List<String>): Boolean =
+        current.value.state == ReplicaState.READY && heads.isNotEmpty() && history.keys.containsAll(heads)
+
+    @Synchronized
+    override fun anchorAt(offset: Int): String? = withNativeLoader {
+        requireOpen()
+        val text = current.value.text
+        if (offset !in 0..text.length || !text.boundary(offset)) return null
+        // Java exposes index-based creation only. Use Automerge's serialized end cursor at EOF.
+        if (offset == text.length) return "e"
+        doc.makeCursor(body, text.codePointCount(0, offset).toLong()).toString()
+    }
+
+    @Synchronized
+    override fun resolveAnchor(anchor: String): Int? = withNativeLoader {
+        requireOpen()
+        try {
+            val index = doc.lookupCursorIndex(body, Cursor.fromString(anchor))
+            val text = current.value.text
+            if (index !in 0..text.length.toLong()) return null
+            text.offsetByCodePoints(0, index.toInt())
+        } catch (_: RuntimeException) {
+            // An invalid or unresolvable cursor has no safe absolute fallback.
+            null
+        }
+    }
 
     @Synchronized
     override fun replace(start: Int, endExclusive: Int, text: String): SyncBytes? = withNativeLoader {

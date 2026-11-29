@@ -47,5 +47,13 @@ interface TextDocument : AutoCloseable {
     override fun close()
 }
 
+/** Sequence anchors use UTF-16 at this boundary and opaque CRDT identifiers on the wire. */
+interface RelativeTextPositions {
+    fun positionHeads(): List<String>
+    fun containsPositionHeads(heads: List<String>): Boolean
+    fun anchorAt(offset: Int): String?
+    fun resolveAnchor(anchor: String): Int?
+}
+
 class InvalidSyncData(message: String) : IllegalArgumentException(message)
 class SyncLimitExceeded(message: String) : IllegalStateException(message)

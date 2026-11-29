@@ -30,7 +30,8 @@ import kotlin.time.Duration.Companion.seconds
 /** Exercises the built plugin through two separate RustRover processes. */
 class SandboxExerciseProject : ProjectActivity {
     override suspend fun execute(project: Project) {
-        val role = System.getProperty("pairsync.projectExercise") ?: return
+        val presenceRole = System.getProperty("pairsync.presenceExercise")
+        val role = presenceRole ?: System.getProperty("pairsync.projectExercise") ?: return
         val lobby = Path.of(checkNotNull(project.basePath))
         if (lobby.fileName.toString() != "rust-project" || lobby.parent.fileName.toString() != role) return
         val exchange = lobby.parent.parent
@@ -161,6 +162,16 @@ class SandboxExerciseProject : ProjectActivity {
                     }
                     val firstDoc = open(main, 0)
                     val secondDoc = open(second, 0)
+                    if (presenceRole != null) {
+                        open(main, 0)
+                        while (editorManager.selectedFiles.firstOrNull() != vfs(main)) delay(50)
+                        SandboxExercisePresence(project, editorManager, service, exchange, role, host).run(
+                            vfs(main), vfs(second), click = ::click, controls = { controls(form) },
+                            mark = ::mark, waitFor = ::waitFor, stage = { stage = it },
+                        )
+                        mark("passed")
+                        return@withContext
+                    }
                     fun append(doc: com.intellij.openapi.editor.Document, text: String) {
                         WriteCommandAction.writeCommandAction(project).withName("PairSync demo edit").run<RuntimeException> {
                             doc.insertString(doc.textLength, text)

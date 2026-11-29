@@ -18,10 +18,10 @@ interface Transport {
 interface TransportConnection {
     val state: StateFlow<TransportState>
 
-    /** Ordered events for one consumer. Direct replies and heartbeat messages are handled internally. */
+    /** One consumer. Durable events stay ordered. v5 presence may be coalesced or arrive ahead of a document update. */
     val incoming: Flow<ProtocolEnvelope>
 
-    /** Queues an uncorrelated client event. Suspends while the bounded queue is full. */
+    /** Queues an uncorrelated event. v5 presence replaces the previous pending presence value. */
     suspend fun send(message: ProtocolMessage)
 
     /** Sends a request and waits for its matching reply. Null uses the transport default. */
@@ -55,4 +55,5 @@ enum class TransportError {
 class TransportException(
     val error: TransportError,
     val protocolCode: ProtocolErrorCode? = null,
+    val supportedVersions: List<Int>? = null,
 ) : IllegalStateException(protocolCode?.name ?: error.name)

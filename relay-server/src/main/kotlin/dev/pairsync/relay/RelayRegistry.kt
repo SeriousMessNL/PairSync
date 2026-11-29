@@ -2,21 +2,33 @@ package dev.pairsync.relay
 
 import dev.pairsync.core.model.*
 import dev.pairsync.protocol.*
+import dev.pairsync.transport.LatestStateMailbox
 import io.ktor.websocket.CloseReason
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.Base64
-import kotlinx.coroutines.channels.Channel
 
-internal class RelayPeer(capacity: Int) {
-    val outgoing = Channel<ByteArray>(capacity)
+internal class RelayPeer(capacity: Int, participantLimit: Int) {
+    val outgoing = LatestStateMailbox<ParticipantId, ByteArray>(capacity, participantLimit)
     val participantId = ParticipantId.generate()
     var displayName = ""
     var version: Int? = null
     var sessionId: SessionId? = null
     val subscriptions = mutableSetOf<DocumentId>()
     val pendingSyncAcks = mutableMapOf<RequestId, SyncAcknowledgement>()
+    var presence: PresenceUpdated? = null
+    var presenceSequence = 0
+    private var presenceBudget = 4L * PRESENCE_INTERVAL_NS
+    private var presenceTime = System.nanoTime()
+
+    fun allowPresence(now: Long = System.nanoTime()): Boolean {
+        presenceBudget = minOf(4 * PRESENCE_INTERVAL_NS, presenceBudget + (now - presenceTime))
+        presenceTime = now
+        if (presenceBudget < PRESENCE_INTERVAL_NS) return false
+        presenceBudget -= PRESENCE_INTERVAL_NS
+        return true
+    }
 
     @Volatile
     var closing: CloseReason? = null
@@ -28,6 +40,10 @@ internal class RelayPeer(capacity: Int) {
             closing = CloseReason(code, reason)
             outgoing.close()
         }
+    }
+
+    private companion object {
+        const val PRESENCE_INTERVAL_NS = 40_000_000L
     }
 }
 
@@ -77,7 +93,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
     @Synchronized
     fun open(): RelayPeer? {
         if (stopping || connections.size >= config.maxConnections) return null
-        return RelayPeer(config.queueCapacity).also { connections.add(it) }
+        return RelayPeer(config.queueCapacity, config.maxParticipantsPerSession).also { connections.add(it) }
     }
 
     @Synchronized
@@ -157,11 +173,20 @@ internal class RelayRegistry(private val config: RelayConfig) {
             is DocumentUnsubscribe -> inRoom(peer, message.sessionId, id) {
                 peer.subscriptions.remove(message.documentId)
                 peer.pendingSyncAcks.values.removeAll { it.documentId == message.documentId }
+                if (peer.presence?.active?.documentId == message.documentId) updatePresence(peer, it, null)
                 send(peer, CommandAcknowledgement(message.sessionId), id)
             }
             is SyncPayload -> inRoom(peer, message.sessionId, id) { sync(peer, it, message, checkNotNull(id)) }
             is SyncAcknowledgement -> inRoom(peer, message.sessionId, id) {
                 if (peer.pendingSyncAcks[id] == message) peer.pendingSyncAcks.remove(id)
+            }
+            is PresenceUpdate -> inRoom(peer, message.sessionId, null) { room ->
+                val active = message.active
+                if (active != null && active.documentId !in peer.subscriptions) {
+                    reject(peer, null, ProtocolErrorCode.NOT_AUTHORIZED)
+                } else if (peer.allowPresence()) {
+                    updatePresence(peer, room, active)
+                }
             }
             is CursorUpdate -> inRoom(peer, message.sessionId, null) {
                 presence(peer, it, message.documentId, CursorUpdated(
@@ -198,7 +223,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
             return reject(peer, id, ProtocolErrorCode.INVALID_REQUEST)
         }
         if (rooms.size >= config.maxSessions) return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
-        val host = participant(peer)
+        val host = participant(peer, colorSlot = 0)
         val session = Session(SessionId.generate(), message.project.id, host.id, mapOf(host.id to host))
         val token = InvitationToken(Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes)))
         if (send(peer, CreateSessionResponse(session, host.id, token), id)) {
@@ -220,7 +245,8 @@ internal class RelayRegistry(private val config: RelayConfig) {
         }
         if (room.peers.size >= config.maxParticipantsPerSession) return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
 
-        val guest = participant(peer)
+        val occupied = room.session.participants.values.mapNotNullTo(mutableSetOf()) { it.colorSlot }
+        val guest = participant(peer, (1..room.peers.size).first { it !in occupied })
         val updated = room.session.addParticipant(guest)
         if (!send(peer, JoinSessionResponse(updated, guest.id), id)) {
             if (peer.closing == null) reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
@@ -230,6 +256,11 @@ internal class RelayRegistry(private val config: RelayConfig) {
         broadcast(room, ParticipantJoined(updated.id, guest), except = peer)
         room.peers.add(peer)
         peer.sessionId = updated.id
+        if (room.version >= ProtocolVersion.PRESENCE) {
+            room.peers.mapNotNull { it.presence }.filter { it.active != null }.forEach { replay ->
+                encode(replay, null, room.version)?.let { peer.outgoing.offer(replay.participantId, it) }
+            }
+        }
     }
 
     private fun leave(peer: RelayPeer, room: Room, id: RequestId?) {
@@ -237,6 +268,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
         if (id != null) send(peer, CommandAcknowledgement(sessionId), id)
         clearMembership(peer)
         room.peers.remove(peer)
+        room.peers.forEach { it.outgoing.remove(peer.participantId) }
         room.pendingChunks.remove(peer)
         if (room.session.isHost(peer.participantId)) {
             rooms.remove(sessionId)
@@ -255,11 +287,12 @@ internal class RelayRegistry(private val config: RelayConfig) {
         peer.sessionId = null
         peer.subscriptions.clear()
         peer.pendingSyncAcks.clear()
+        peer.presence = null
     }
 
     private fun update(peer: RelayPeer, room: Room, message: UpdateParticipant, id: RequestId) {
         if (message.displayName.length > MAX_NAME_LENGTH) return reject(peer, id, ProtocolErrorCode.INVALID_REQUEST)
-        val updated = participant(peer).copy(displayName = message.displayName)
+        val updated = room.session.participants.getValue(peer.participantId).copy(displayName = message.displayName)
         if (!broadcast(room, ParticipantUpdated(room.session.id, updated))) {
             return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
         }
@@ -293,7 +326,10 @@ internal class RelayRegistry(private val config: RelayConfig) {
         room.manifest = next
         val retired = room.snapshots.keys - documents
         for (document in retired) retainedBytes -= room.snapshots.remove(document)!!.bytes
-        for (member in room.peers) member.subscriptions.removeAll(retired)
+        for (member in room.peers) {
+            member.subscriptions.removeAll(retired)
+            if (member.presence?.active?.documentId in retired) updatePresence(member, room, null)
+        }
         // Outstanding acknowledgement tickets remain valid after retirement.
         for ((guest, pending) in room.pendingChunks) reject(guest, pending.requestId, ProtocolErrorCode.REVISION_CONFLICT)
         room.pendingChunks.clear()
@@ -409,10 +445,20 @@ internal class RelayRegistry(private val config: RelayConfig) {
     }
 
     private fun presence(peer: RelayPeer, room: Room, documentId: DocumentId, message: ProtocolMessage) {
+        if (room.version >= ProtocolVersion.PRESENCE) return reject(peer, null, ProtocolErrorCode.INVALID_REQUEST)
         if (documentId !in peer.subscriptions) return reject(peer, null, ProtocolErrorCode.NOT_AUTHORIZED)
+        if (!peer.allowPresence()) return
         if (!broadcast(room, message, except = peer, documentId = documentId)) {
             reject(peer, null, ProtocolErrorCode.RESOURCE_LIMIT)
         }
+    }
+
+    private fun updatePresence(peer: RelayPeer, room: Room, active: ActiveDocumentPresence?) {
+        if (peer.presence?.active == active || peer.presenceSequence == Int.MAX_VALUE) return
+        val event = PresenceUpdated(room.session.id, peer.participantId, ++peer.presenceSequence, active)
+        val bytes = encode(event, null, room.version) ?: return
+        peer.presence = event.takeIf { active != null }
+        room.peers.filter { it != peer }.forEach { it.outgoing.offer(peer.participantId, bytes) }
     }
 
     private inline fun inRoom(peer: RelayPeer, sessionId: SessionId, id: RequestId?, action: (Room) -> Unit) {
@@ -422,7 +468,8 @@ internal class RelayRegistry(private val config: RelayConfig) {
         } else action(room)
     }
 
-    private fun participant(peer: RelayPeer) = Participant(peer.participantId, peer.displayName, ConnectionState.CONNECTED)
+    private fun participant(peer: RelayPeer, colorSlot: Int) = Participant(peer.participantId, peer.displayName,
+        ConnectionState.CONNECTED, colorSlot.takeIf { (peer.version ?: 0) >= ProtocolVersion.PRESENCE })
 
     private fun broadcast(
         room: Room, message: ProtocolMessage, except: RelayPeer? = null, documentId: DocumentId? = null,
@@ -445,7 +492,7 @@ internal class RelayRegistry(private val config: RelayConfig) {
 
     private fun offer(peer: RelayPeer, bytes: ByteArray): Boolean {
         if (peer.closing != null) return false
-        if (peer.outgoing.trySend(bytes).isSuccess) return true
+        if (peer.outgoing.reliable.trySend(bytes).isSuccess) return true
         peer.finish(CloseReason.Codes.VIOLATED_POLICY, "Outbound queue limit")
         return false
     }

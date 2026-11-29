@@ -5,6 +5,7 @@ plugins {
 
 dependencies {
     implementation(project(":protocol"))
+    implementation(project(":transport-api"))
     implementation("io.ktor:ktor-server-cio:3.6.2")
     implementation("io.ktor:ktor-server-websockets:3.6.2")
     runtimeOnly("org.slf4j:slf4j-nop:2.0.20")

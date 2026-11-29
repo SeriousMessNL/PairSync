@@ -2,11 +2,12 @@ param(
     [Parameter(Mandatory)][ValidateSet('A','B')][string] $Instance,
     [switch] $Exercise,
     [switch] $ProjectExercise,
+    [switch] $PresenceExercise,
     [string] $IdeHome = "$env:LOCALAPPDATA\Programs\RustRover",
     [string] $SandboxRoot = "$env:TEMP\PairSync-demo"
 )
 $ErrorActionPreference = 'Stop'
-if ($Exercise -and $ProjectExercise) { throw 'Choose one exercise mode.' }
+if (@($Exercise, $ProjectExercise, $PresenceExercise).Where({ $_ }).Count -gt 1) { throw 'Choose one exercise mode.' }
 $root = [IO.Path]::GetFullPath((Join-Path $SandboxRoot $Instance))
 $project = Join-Path $root 'rust-project'
 $info = Get-Content -Raw -LiteralPath (Join-Path $IdeHome 'product-info.json') | ConvertFrom-Json
@@ -22,15 +23,18 @@ Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $root 'plugins')
 [IO.File]::WriteAllText((Join-Path $project 'src/main.rs'), "fn main() {`n    let value = 1;`n    println!(`"{value}`");`n}`n")
 $options = Join-Path $root 'demo.vmoptions'
 $lines = @(Get-Content -LiteralPath (Join-Path $IdeHome 'bin/rustrover64.exe.vmoptions'))
-if ($ProjectExercise -and $Instance -eq 'A') {
-    [IO.File]::WriteAllText((Join-Path $project 'src/second.rs'), "pub const EXAMPLE: u32 = 10;`n")
+if (($ProjectExercise -or $PresenceExercise) -and $Instance -eq 'A') {
+    $second = "pub const EXAMPLE: u32 = 10;`n"
+    if ($PresenceExercise) { $second += (1..200 | ForEach-Object { "// Shared line $_`n" }) -join '' }
+    [IO.File]::WriteAllText((Join-Path $project 'src/second.rs'), $second)
     [IO.File]::WriteAllBytes((Join-Path $project 'data.bin'), [byte[]](0..255))
 }
-if ($Exercise -or $ProjectExercise) {
+if ($Exercise -or $ProjectExercise -or $PresenceExercise) {
     $helper = Join-Path $PSScriptRoot 'build/libs/sandbox-exercise.jar'
     $dest = [IO.Directory]::CreateDirectory((Join-Path $root 'plugins/exercise/lib'))
     Copy-Item -LiteralPath $helper -Destination $dest.FullName
-    if ($ProjectExercise) { $lines += "-Dpairsync.projectExercise=$Instance" }
+    if ($PresenceExercise) { $lines += "-Dpairsync.presenceExercise=$Instance" }
+    elseif ($ProjectExercise) { $lines += "-Dpairsync.projectExercise=$Instance" }
     else { $lines += "-Dpairsync.exercise=$Instance" }
 }
 foreach ($sub in 'config','system','plugins','log') {

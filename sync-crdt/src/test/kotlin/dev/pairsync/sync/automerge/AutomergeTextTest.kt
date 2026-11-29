@@ -16,6 +16,55 @@ class AutomergeTextTest {
     private val factory = AutomergeTextDocuments()
 
     @Test
+    fun relativeCursorsUseUtf16AndSurviveConcurrentEditsAndDeletion() {
+        pair("a\uD83D\uDE00bc\n") { a, b ->
+            val sender = a as RelativeTextPositions
+            val receiver = b as RelativeTextPositions
+            assertNull(sender.anchorAt(2))
+            val start = sender.anchorAt(3)!!
+            val end = sender.anchorAt(5)!!
+            assertEquals(3, receiver.resolveAnchor(start))
+            assertEquals(a.text.length, receiver.resolveAnchor(sender.anchorAt(a.text.length)!!))
+            val prefix = a.insert(0, "\uD83C\uDF0D")!!
+            val inside = b.insert(4, "xx")!!
+            a.apply(inside)
+            b.apply(prefix)
+            assertEquals(a.text, b.text)
+            for (positions in listOf(sender, receiver)) {
+                assertEquals(5, positions.resolveAnchor(start))
+                assertEquals(9, positions.resolveAnchor(end))
+            }
+            b.delete(2, 6)
+            assertEquals("\uD83C\uDF0Dxxc\n", b.text)
+            assertEquals(2, receiver.resolveAnchor(start))
+            assertEquals(5, receiver.resolveAnchor(end))
+            assertNull(receiver.resolveAnchor("invalid"))
+        }
+    }
+
+    @Test
+    fun cursorBasisBecomesAvailableAfterItsChangesAndSurvivesRestore() {
+        pair("") { a, b ->
+            val from = a as RelativeTextPositions
+            val to = b as RelativeTextPositions
+            val end = from.anchorAt(0)!!
+            assertEquals(0, to.resolveAnchor(end))
+            val insert = a.insert(0, "new")!!
+            val heads = from.positionHeads()
+            val anchor = from.anchorAt(1)!!
+            assertFalse(to.containsPositionHeads(heads))
+            assertNull(to.resolveAnchor(anchor))
+            b.apply(insert)
+            assertTrue(to.containsPositionHeads(heads))
+            assertEquals(1, to.resolveAnchor(anchor))
+            factory.restore(id, b.snapshot()).use {
+                assertEquals(1, (it as RelativeTextPositions).resolveAnchor(anchor))
+                assertTrue(it.containsPositionHeads(heads))
+            }
+        }
+    }
+
+    @Test
     fun utf16EditsPreserveEmojiEmptyTextAndMultilineSource() {
         factory.create(id, "").use { doc ->
             doc.insert(0, "A😀BC\nfn main() {}\n")

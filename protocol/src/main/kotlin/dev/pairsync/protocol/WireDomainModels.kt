@@ -62,6 +62,8 @@ private data class WireParticipant(
     val id: ParticipantId,
     val displayName: String,
     val connectionState: WireConnectionState,
+    @Serializable(with = WireIntSerializer::class)
+    val colorSlot: Int? = null,
 )
 
 internal object ParticipantSerializer : KSerializer<Participant> by mappedSerializer(
@@ -71,9 +73,10 @@ internal object ParticipantSerializer : KSerializer<Participant> by mappedSerial
             participant.id,
             participant.displayName,
             WireConnectionState.entries.first { it.domain == participant.connectionState },
+            participant.colorSlot,
         )
     },
-    { Participant(it.id, it.displayName, it.connectionState.domain) },
+    { Participant(it.id, it.displayName, it.connectionState.domain, it.colorSlot) },
 )
 
 @Serializable

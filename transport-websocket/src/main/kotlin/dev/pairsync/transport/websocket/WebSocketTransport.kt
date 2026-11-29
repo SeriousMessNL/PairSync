@@ -1,5 +1,6 @@
 package dev.pairsync.transport.websocket
 
+import dev.pairsync.core.model.ParticipantId
 import dev.pairsync.protocol.*
 import dev.pairsync.transport.*
 import io.ktor.client.HttpClient
@@ -16,7 +17,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Semaphore
 
 data class WebSocketTransportConfig(
@@ -63,17 +64,22 @@ private class WebSocketConnection(
 
     private val status = MutableStateFlow<TransportState>(TransportState.Connecting)
     override val state = status.asStateFlow()
-    private val events = Channel<ProtocolEnvelope>(config.queueCapacity)
-    override val incoming = events.receiveAsFlow()
-    private val writes = Channel<Frame.Text>(config.queueCapacity)
+    private val events = LatestStateMailbox<ParticipantId, ProtocolEnvelope>(config.queueCapacity, 64)
+    override val incoming = flow {
+        while (true) emit(events.receive() ?: break)
+    }
+    private val writes = LatestStateMailbox<Unit, Frame.Text>(config.queueCapacity, 1)
     private val pending = ConcurrentHashMap<RequestId, Pending>()
     private val requestSlots = Semaphore(config.maxPendingRequests)
     val ready = CompletableDeferred<Unit>()
     private val worker = CoroutineScope(Dispatchers.IO).launch { run(endpoint, handshake) }
 
     override suspend fun send(message: ProtocolMessage) {
-        require(message is CursorUpdate || message is SelectionUpdate) { "Expected a client presence event" }
-        enqueue(ProtocolEnvelope(message, version = connectedVersion()))
+        require(message is PresenceUpdate || message is CursorUpdate || message is SelectionUpdate) {
+            "Expected a client presence event"
+        }
+        val envelope = ProtocolEnvelope(message, version = connectedVersion())
+        if (message is PresenceUpdate) writes.offer(Unit, encode(envelope)) else enqueue(envelope)
     }
 
     override suspend fun request(message: CorrelatedMessage, timeout: Duration?): ProtocolEnvelope {
@@ -129,7 +135,7 @@ private class WebSocketConnection(
     private suspend fun enqueue(envelope: ProtocolEnvelope) {
         val frame = encode(envelope)
         try {
-            writes.send(frame)
+            writes.reliable.send(frame)
         } catch (_: kotlinx.coroutines.channels.ClosedSendChannelException) {
             throw TransportException(TransportError.CONNECTION_CLOSED)
         }
@@ -175,7 +181,8 @@ private class WebSocketConnection(
                     }
                 }
                 try {
-                    for (frame in writes) {
+                    while (true) {
+                        val frame = writes.receive() ?: break
                         if (withTimeoutOrNull(config.requestTimeout) { session.send(frame); true } == null) {
                             throw TransportException(TransportError.BACKPRESSURE)
                         }
@@ -244,10 +251,15 @@ private class WebSocketConnection(
                 is ProtocolError -> {
                     if (id == null) publish(envelope)
                     else pending[id]?.reply?.completeExceptionally(
-                        TransportException(TransportError.REMOTE_REJECTION, message.code),
+                        TransportException(TransportError.REMOTE_REJECTION, message.code, message.supportedVersions),
                     )
                 }
-                is ParticipantJoined, is ParticipantLeft, is ParticipantUpdated, is SessionEnded,
+                is PresenceUpdated -> events.offer(message.participantId, envelope)
+                is ParticipantLeft -> {
+                    events.remove(message.participantId)
+                    publish(envelope)
+                }
+                is ParticipantJoined, is ParticipantUpdated, is SessionEnded,
                 is CursorUpdated, is SelectionUpdated, is ChatBroadcast, is ProjectManifestChanged, is ProjectChunkDemand,
                 is ProjectDocumentNeeded -> publish(envelope)
                 Pong, is CreateSessionResponse, is JoinSessionResponse, is DocumentSnapshot,
@@ -285,7 +297,7 @@ private class WebSocketConnection(
     }
 
     private suspend fun publish(envelope: ProtocolEnvelope) {
-        if (withTimeoutOrNull(config.requestTimeout) { events.send(envelope); true } == null) {
+        if (withTimeoutOrNull(config.requestTimeout) { events.reliable.send(envelope); true } == null) {
             throw TransportException(TransportError.BACKPRESSURE)
         }
     }

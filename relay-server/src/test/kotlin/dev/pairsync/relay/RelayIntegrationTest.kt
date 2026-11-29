@@ -46,7 +46,7 @@ class RelayIntegrationTest {
             val reply = socket.envelope()
             assertEquals(id, reply.requestId)
             val error = assertIs<ProtocolError>(reply.message)
-            assertEquals(listOf(2, 3, 4), error.supportedVersions)
+            assertEquals(listOf(2, 3, 4, 5), error.supportedVersions)
         }
     }
 
@@ -112,6 +112,68 @@ class RelayIntegrationTest {
         // A marker sent after both earlier requests have been processed exposes any leaked event ahead of it.
         outsider.request(ChatSubmit(other.session.id, "marker"))
         assertEquals("marker", assertIs<ChatBroadcast>(outsider.next()).message.text)
+    }
+
+    @Test
+    fun anchoredPresenceIsAuthorizedReplayedAndClearedAcrossFileSwitches() = scenario {
+        val host = connect("Same name", version = 5)
+        val guest = connect("Same name", version = 5)
+        val outsider = connect("Outsider", version = 5)
+        val room = host.create()
+        val member = guest.join(room)
+        val id = room.session.id
+        assertIs<ParticipantJoined>(host.next())
+        assertEquals(0, member.session.participants[room.selfId]?.colorSlot)
+        assertEquals(1, member.session.participants[member.selfId]?.colorSlot)
+        val first = DocumentId.generate()
+        val second = DocumentId.generate()
+        val basis = listOf("0".repeat(64))
+        val active = ActiveDocumentPresence(first, basis, listOf(PresenceCaret("e")), true)
+        guest.send(PresenceUpdate(id, active))
+        assertEquals(ProtocolErrorCode.NOT_AUTHORIZED, assertIs<ProtocolError>(guest.next()).code)
+        val other = outsider.create()
+        outsider.send(PresenceUpdate(id, active))
+        assertEquals(ProtocolErrorCode.NOT_AUTHORIZED, assertIs<ProtocolError>(outsider.next()).code)
+        for (doc in listOf(first, second)) {
+            host.request(PublishDocumentSnapshot(id, doc, BinaryPayload.fromBytes(byteArrayOf(1))))
+            host.request(DocumentSubscribe(id, doc))
+        }
+        host.send(PresenceUpdate(id, active))
+        assertEquals(PresenceUpdated(id, room.selfId, 1, active), guest.next())
+        val late = connect("Late", version = 5)
+        late.join(room)
+        assertIs<ParticipantJoined>(guest.next())
+        assertIs<ParticipantJoined>(host.next())
+        assertEquals(PresenceUpdated(id, room.selfId, 1, active), late.next())
+        val switched = active.copy(documentId = second, focused = false)
+        host.send(PresenceUpdate(id, switched))
+        assertEquals(PresenceUpdated(id, room.selfId, 2, switched), guest.next())
+        host.request(DocumentUnsubscribe(id, second))
+        assertEquals(PresenceUpdated(id, room.selfId, 3, null), guest.next())
+        outsider.request(ChatSubmit(other.session.id, "isolated"))
+        assertEquals("isolated", assertIs<ChatBroadcast>(outsider.next()).message.text)
+    }
+
+    @Test
+    fun legacyRoomsAdvertiseTheirVersionForACompatibleRetry() = scenario {
+        val host = connect("Host", version = 4)
+        val room = host.create()
+        val newClient = connect("New client", version = 5)
+        val error = assertFailsWith<TransportException> { newClient.join(room) }
+        assertEquals(ProtocolErrorCode.UNSUPPORTED_VERSION, error.protocolCode)
+        assertEquals(listOf(4), error.supportedVersions)
+        val guest = connect("New client", version = 4).join(room)
+        assertNull(guest.session.participants[guest.selfId]?.colorSlot)
+    }
+
+    @Test
+    fun presenceRateLimitAllowsABurstThenRefills() {
+        val peer = RelayPeer(4, 8)
+        val now = System.nanoTime()
+        repeat(4) { assertTrue(peer.allowPresence(now)) }
+        repeat(1000) { assertFalse(peer.allowPresence(now)) }
+        assertTrue(peer.allowPresence(now + 40_000_000))
+        assertFalse(peer.allowPresence(now + 40_000_000))
     }
 
     @Test
@@ -399,8 +461,9 @@ class RelayIntegrationTest {
             name: String,
             claimedId: UserId = UserId.generate(),
             config: WebSocketTransportConfig = WebSocketTransportConfig(),
+            version: Int = 2,
         ): TransportConnection = WebSocketTransport(config)
-            .connect(endpoint, ClientHandshake(listOf(2), UserIdentity(claimedId, name))).also(clients::add)
+            .connect(endpoint, ClientHandshake(listOf(version), UserIdentity(claimedId, name))).also(clients::add)
 
         suspend fun raw(action: suspend (DefaultWebSocketSession) -> Unit) {
             HttpClient(ClientCio) { install(ClientWebSockets) }.use { http ->

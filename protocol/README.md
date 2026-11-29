@@ -1,4 +1,4 @@
-# PairSync wire protocol v3
+# PairSync wire protocol
 
 The protocol uses one UTF-8 JSON object per message. A transport defines framing and message size limits. In Kotlin, use `ProtocolCodec.encode` and `ProtocolCodec.decode` with `ProtocolEnvelope`.
 
@@ -6,7 +6,7 @@ The protocol uses one UTF-8 JSON object per message. A transport defines framing
 
 | Field | Wire value |
 | --- | --- |
-| `version` | Required positive 32-bit JSON integer. Bootstrap messages use `1`. Negotiated traffic uses `2` or `3`. |
+| `version` | Required positive 32-bit JSON integer. Bootstrap messages use `1`. Negotiated traffic uses `2` through `5`. |
 | `type` | Required case-sensitive message name from the table below. |
 | `requestId` | UUID string. The message table specifies when it is required, optional, or forbidden. Omit it when absent. |
 | `payload` | Required object containing the message fields. Use `{}` for messages without fields. |
@@ -17,7 +17,18 @@ A requester generates a fresh request ID. Its direct response or error echoes th
 
 The client sends `client_handshake` using the bootstrap envelope and offers a nonempty list of distinct positive versions. The server selects the highest common version via `ProtocolVersion.negotiate` and returns it in `server_handshake` using the bootstrap envelope and the original request ID. The client verifies that the selection was offered, then both peers use the selected version. On no overlap, the server sends a correlated `unsupported_version` error in the bootstrap envelope, with its own supported versions, and the connection remains unnegotiated.
 
-V2 introduced invitations and the session lifecycle. V3 adds revisioned document replay. The host's negotiated version applies to the entire room. A peer with a valid invitation and a different version receives `unsupported_version` with the room's version. Both versions retain their own document schemas. A v1-only peer receives an unsupported-version error during the bootstrap exchange.
+V2 introduced invitations and the session lifecycle. V3 adds revisioned document replay, v4 adds project sharing, and v5 adds CRDT-relative presence. The host's negotiated version applies to the entire room. A peer with a valid invitation and a different version receives `unsupported_version` with the room's version. The plugin reconnects with that version when joining a v3 or v4 room. The relay continues to serve v2 clients. A v1-only peer receives an unsupported-version error during the bootstrap exchange.
+
+## Protocol v5 presence
+
+| Type | Direction | Request ID | Payload fields |
+| --- | --- | --- | --- |
+| `presence_update` | C → S | Forbidden | `sessionId`, nullable `active` |
+| `presence_updated` | S → C | Forbidden | `sessionId`, relay-assigned `participantId`, positive `sequence`, nullable `active` |
+
+The `active` object contains `documentId`, up to 64 unique lowercase SHA-256 change `heads`, one to eight `carets` (primary first), and the boolean `focused`. A caret contains a native Automerge `caret` string and an optional pair of `start` and `end` strings. Each position is `s`, `e`, or a bounded decimal operation counter and hexadecimal actor ID joined by `@`. A leading minus sign denotes Automerge's before affinity. The relay checks the wire shape and the sender's subscription. The receiver checks the basis against its displayed CRDT history and resolves positions against that document. No filesystem paths are sent in presence messages.
+
+An absent active document is represented by `active: null`. The relay generates sequences per participant connection, publishes only changed states, and replays current active states on join. It also clears presence on unsubscribe, manifest removal and departure. A participant record in v5 may include a relay-assigned `colorSlot`, a nonnegative integer preserved across display-name changes. A reconnect creates a new participant identity. Versions 2–4 keep the existing absolute cursor and selection schema. The v5 plugin renders relative presence only.
 
 ## Messages
 

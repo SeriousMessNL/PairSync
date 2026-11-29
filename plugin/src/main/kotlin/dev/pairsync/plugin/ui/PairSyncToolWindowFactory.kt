@@ -11,6 +11,9 @@ import com.intellij.ui.content.ContentFactory
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.ui.dsl.builder.AlignX
 import dev.pairsync.plugin.CollaborationService
+import dev.pairsync.plugin.participantColor
+import dev.pairsync.plugin.presenceName
+import dev.pairsync.core.model.Participant
 import dev.pairsync.protocol.ProjectEntry
 import dev.pairsync.protocol.ProjectEntryKind
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
@@ -23,8 +26,11 @@ import kotlinx.coroutines.*
 import java.awt.datatransfer.StringSelection
 import javax.swing.JButton
 import javax.swing.JPasswordField
+import com.intellij.util.ui.ColorIcon
 
 class PairSyncToolWindowFactory : ToolWindowFactory {
+    private data class ParticipantRow(val participant: Participant, val description: String, val canFollow: Boolean)
+
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val service = project.service<CollaborationService>()
         val relay = JBTextField("ws://127.0.0.1:8080/ws", 16)
@@ -32,7 +38,22 @@ class PairSyncToolWindowFactory : ToolWindowFactory {
         val token = JPasswordField(16)
         val status = JBLabel()
         val room = JBLabel()
-        val participants = JBList<String>()
+        val participants = JBList<ParticipantRow>()
+        participants.name = "PairSync participants"
+        participants.selectionMode = ListSelectionModel.SINGLE_SELECTION
+        participants.cellRenderer = object : DefaultListCellRenderer() {
+            override fun getListCellRendererComponent(list: JList<*>, value: Any?, index: Int,
+                selected: Boolean, focus: Boolean): java.awt.Component {
+                super.getListCellRendererComponent(list, "", index, selected, focus)
+                val row = value as? ParticipantRow ?: return this
+                putClientProperty("html.disable", true)
+                text = row.description
+                icon = ColorIcon(10, participantColor(row.participant, background))
+                return this
+            }
+        }
+        val follow = JButton("Follow participant")
+        val stopFollowing = JButton("Stop following")
         val document = JBLabel()
         val create = JButton("Create session")
         val join = JButton("Join session")
@@ -98,6 +119,8 @@ class PairSyncToolWindowFactory : ToolWindowFactory {
         copy.addActionListener { service.invitation()?.let { CopyPasteManager.getInstance().setContents(StringSelection(it)) } }
         share.addActionListener { service.shareActive() }
         leave.addActionListener { service.leave() }
+        follow.addActionListener { participants.selectedValue?.let { service.followParticipant(it.participant.id) } }
+        stopFollowing.addActionListener { service.followParticipant(null) }
         val form = panel {
             row { label("Relay URL") }
             row { cell(relay).resizableColumn().align(AlignX.FILL) }
@@ -110,7 +133,8 @@ class PairSyncToolWindowFactory : ToolWindowFactory {
             row { cell(status) }
             row { cell(room) }
             row { label("Participants") }
-            row { cell(participants) }
+            row { cell(participants).resizableColumn().align(AlignX.FILL) }
+            row { cell(follow); cell(stopFollowing) }
             row { cell(share) }
             row { cell(document) }
             row { label("Include paths (semicolon separated)") }
@@ -131,6 +155,13 @@ class PairSyncToolWindowFactory : ToolWindowFactory {
         val ui = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
         content.setDisposer { ui.cancel() }
         var shown = emptyList<ProjectEntry>()
+        var shownParticipants = emptyList<ParticipantRow>()
+        fun updateFollow() {
+            val following = service.state.value.following
+            val selected = participants.selectedValue
+            follow.isEnabled = selected?.canFollow == true && selected.participant.id != following
+            stopFollowing.isEnabled = following != null
+        }
         fun updateOpen() {
             val state = service.state.value
             val selected = files.selectedValue
@@ -138,6 +169,7 @@ class PairSyncToolWindowFactory : ToolWindowFactory {
                 selected != null && selected.kind != ProjectEntryKind.DIRECTORY
         }
         files.addListSelectionListener { updateOpen() }
+        participants.addListSelectionListener { updateFollow() }
         ui.launch {
             service.state.collect { state ->
                 create.isEnabled = !state.busy
@@ -168,7 +200,39 @@ class PairSyncToolWindowFactory : ToolWindowFactory {
                 share.text = if (state.host) "Share active file" else "Synchronize active file"
                 status.text = state.connection
                 room.text = state.session?.let { "Session ${it.id.value}" } ?: ""
-                participants.setListData(state.session?.participants?.values.orEmpty().map { it.displayName }.toTypedArray())
+                val members = state.session?.participants?.values.orEmpty()
+                val duplicateNames = members.groupingBy(::presenceName).eachCount()
+                val rows = members.map { member ->
+                    val active = state.presence[member.id]
+                    val description = buildList {
+                        val displayName = presenceName(member)
+                        add(if ((duplicateNames[displayName] ?: 0) > 1)
+                            "$displayName (${member.colorSlot?.plus(1) ?: member.id.value.toString().take(8)})"
+                        else displayName)
+                        if (member.id == state.session?.hostId) add("Host")
+                        if (member.id == state.selfId) add("You")
+                        add(member.connectionState.name.lowercase().replaceFirstChar(Char::uppercaseChar))
+                        if (state.presenceEnabled) {
+                            if (active == null) add("Unavailable")
+                            else {
+                                add(state.presencePaths[active.documentId] ?: "Shared file")
+                                if (!active.focused) add("Editor unfocused")
+                            }
+                        }
+                        if (member.id == state.following) add("Following")
+                    }.joinToString(" · ")
+                    ParticipantRow(member, description, active != null && member.id != state.selfId &&
+                        state.presencePaths.containsKey(active.documentId))
+                }
+                if (shownParticipants != rows) {
+                    val selected = participants.selectedValue?.participant?.id
+                    shownParticipants = rows
+                    participants.setListData(rows.toTypedArray())
+                    participants.selectedIndex = rows.indexOfFirst { it.participant.id == selected }
+                }
+                follow.isVisible = state.presenceEnabled
+                stopFollowing.isVisible = state.presenceEnabled
+                updateFollow()
                 document.text = state.document
             }
         }
