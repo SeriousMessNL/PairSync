@@ -19,8 +19,8 @@ value class RequestId(val value: UUID) {
 
 object ProtocolVersion {
     const val BOOTSTRAP = 1
-    const val CURRENT = 3
-    val supportedVersions: Set<Int> = Collections.unmodifiableSet(linkedSetOf(2, CURRENT))
+    const val CURRENT = 4
+    val supportedVersions: Set<Int> = Collections.unmodifiableSet(linkedSetOf(2, 3, CURRENT))
 
     fun negotiate(peerVersions: Iterable<Int>): Int? =
         peerVersions.asSequence().filter { it in supportedVersions }.maxOrNull()
@@ -47,7 +47,8 @@ data class ProtocolEnvelope(
                 else -> true
             }) { "Revisioned document synchronization requires protocol v3" }
         }
-        if (version == 3) {
+        require(message !is ProjectMessage || version >= 4) { "Project sharing requires protocol v4" }
+        if (version >= 3) {
             require(message !is DocumentSnapshot || message.baseRevision != null) { "Snapshot requires a base revision" }
             require(message !is SyncAcknowledgement || message.revision != null) { "Acknowledgement requires a revision" }
         }

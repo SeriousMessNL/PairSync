@@ -81,3 +81,6 @@ The transport API uses Kotlin coroutines 1.11.0 and protocol types. Ktor 3.6.2 w
 Handshake identities and display names are client claims. Membership is authorized on the server against the connection, and the relay assigns chat authors and timestamps. Invalid directions, malformed envelopes, and unsupported versions are rejected. The relay emits no logs containing message contents or invitation tokens.
 
 The development endpoint uses cleartext WebSockets. Public operation requires TLS, authenticated identities, an explicit authorization and invitation policy, origin validation for browser clients, and admission and rate limiting before WebSocket upgrade. The configured connection cap applies after upgrade. Replay lasts for the lifetime of the room. Host departure or relay restart discards the room. The relay trusts the host to supply a valid checkpoint and forwards subscriber bytes without interpreting CRDT operations. Clients validate their histories and surface recovery failures.
+
+
+Protocol v4 rooms can keep a bounded project manifest and broker requester-correlated file chunks from the host. The relay keeps its existing in-memory CRDT retention policy. It stores no project file archive. See [protocol v4](../protocol/README.md#protocol-v4-project-sharing).

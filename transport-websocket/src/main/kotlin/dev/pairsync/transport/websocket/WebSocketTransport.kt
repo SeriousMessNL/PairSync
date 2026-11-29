@@ -80,7 +80,8 @@ private class WebSocketConnection(
         require(message is Ping || message is CreateSessionRequest || message is JoinSessionRequest ||
             message is LeaveSession || message is UpdateParticipant || message is DocumentSubscribe ||
             message is DocumentUnsubscribe || message is PublishDocumentSnapshot || message is SyncPayload ||
-            message is ChatSubmit) { "Expected a client request" }
+            message is ChatSubmit || message is GetProjectManifest || message is PublishProjectManifest ||
+            message is GetProjectChunk || message is SupplyProjectChunk || message is CancelProjectTransfer) { "Expected a client request" }
         val deadline = timeout ?: config.requestTimeout
         require(deadline.isFinite() && deadline.isPositive())
         if (!requestSlots.tryAcquire()) throw TransportException(TransportError.BACKPRESSURE)
@@ -236,7 +237,7 @@ private class WebSocketConnection(
             when (val message = envelope.message) {
                 Ping -> enqueue(ProtocolEnvelope(Pong, id, version))
                 is SyncPayload -> {
-                    if (version == 3 && message.revision == null) invalidMessage()
+                    if (version >= 3 && message.revision == null) invalidMessage()
                     publish(envelope)
                     enqueue(ProtocolEnvelope(SyncAcknowledgement(message.sessionId, message.documentId, message.revision), id, version))
                 }
@@ -247,9 +248,10 @@ private class WebSocketConnection(
                     )
                 }
                 is ParticipantJoined, is ParticipantLeft, is ParticipantUpdated, is SessionEnded,
-                is CursorUpdated, is SelectionUpdated, is ChatBroadcast -> publish(envelope)
+                is CursorUpdated, is SelectionUpdated, is ChatBroadcast, is ProjectManifestChanged, is ProjectChunkDemand,
+                is ProjectDocumentNeeded -> publish(envelope)
                 Pong, is CreateSessionResponse, is JoinSessionResponse, is DocumentSnapshot,
-                is SyncAcknowledgement, is CommandAcknowledgement -> {
+                is SyncAcknowledgement, is CommandAcknowledgement, is ProjectManifestReply, is ProjectChunkReply -> {
                     val waiting = pending[id] ?: continue // A reply may arrive after cancellation or expiry.
                     if (!matches(waiting.request, message)) invalidMessage()
                     waiting.reply.complete(envelope)
@@ -273,6 +275,12 @@ private class WebSocketConnection(
         is UpdateParticipant -> reply is CommandAcknowledgement && reply.sessionId == request.sessionId
         is DocumentUnsubscribe -> reply is CommandAcknowledgement && reply.sessionId == request.sessionId
         is ChatSubmit -> reply is CommandAcknowledgement && reply.sessionId == request.sessionId
+        is GetProjectManifest -> reply is ProjectManifestReply && reply.sessionId == request.sessionId
+        is PublishProjectManifest -> reply is CommandAcknowledgement && reply.sessionId == request.sessionId
+        is SupplyProjectChunk -> reply is CommandAcknowledgement && reply.sessionId == request.sessionId
+        is CancelProjectTransfer -> reply is CommandAcknowledgement && reply.sessionId == request.sessionId
+        is GetProjectChunk -> reply is ProjectChunkReply && reply.sessionId == request.sessionId &&
+            reply.chunk == request.chunk
         else -> false
     }
 

@@ -35,9 +35,14 @@ internal data class RelayCounts(val connections: Int, val sessions: Int, val sna
 
 /** Registry transitions and queue insertions share one lock, so peers see events in state order. */
 internal class RelayRegistry(private val config: RelayConfig) {
+    private data class PendingChunk(val requestId: RequestId, val key: ProjectChunkKey, val ticket: String,
+        val bytes: Int, val started: Long = System.nanoTime())
+
     private class Room(
         var session: Session, val invitation: InvitationToken, val peers: MutableSet<RelayPeer>, val version: Int,
     ) {
+        var manifest = ProjectManifest.EMPTY
+        val pendingChunks = mutableMapOf<RelayPeer, PendingChunk>()
         val snapshots = mutableMapOf<DocumentId, RetainedDocument>()
     }
 
@@ -125,6 +130,26 @@ internal class RelayRegistry(private val config: RelayConfig) {
             is LeaveSession -> inRoom(peer, message.sessionId, id) { leave(peer, it, id) }
             is UpdateParticipant -> inRoom(peer, message.sessionId, id) { update(peer, it, message, checkNotNull(id)) }
             is ChatSubmit -> inRoom(peer, message.sessionId, id) { chat(peer, it, message, checkNotNull(id)) }
+            is GetProjectManifest -> inRoom(peer, message.sessionId, id) {
+                send(peer, ProjectManifestReply(message.sessionId, it.manifest), id)
+            }
+            is PublishProjectManifest -> inRoom(peer, message.sessionId, id) {
+                publishProject(peer, it, message.manifest, checkNotNull(id))
+            }
+            is GetProjectChunk -> inRoom(peer, message.sessionId, id) {
+                requestChunk(peer, it, message, checkNotNull(id))
+            }
+            is SupplyProjectChunk -> inRoom(peer, message.sessionId, id) {
+                supplyChunk(peer, it, message, checkNotNull(id))
+            }
+            is CancelProjectTransfer -> inRoom(peer, message.sessionId, id) {
+                val pending = it.pendingChunks[peer]
+                if (pending?.key?.transferId == message.transferId) {
+                    it.pendingChunks.remove(peer)
+                    reject(peer, pending.requestId, ProtocolErrorCode.INVALID_REQUEST)
+                }
+                send(peer, CommandAcknowledgement(message.sessionId), id)
+            }
             is PublishDocumentSnapshot -> inRoom(peer, message.sessionId, id) {
                 publishSnapshot(peer, it, message, checkNotNull(id))
             }
@@ -212,9 +237,12 @@ internal class RelayRegistry(private val config: RelayConfig) {
         if (id != null) send(peer, CommandAcknowledgement(sessionId), id)
         clearMembership(peer)
         room.peers.remove(peer)
+        room.pendingChunks.remove(peer)
         if (room.session.isHost(peer.participantId)) {
             rooms.remove(sessionId)
             retainedBytes -= room.snapshots.values.sumOf { it.bytes }
+            for ((guest, pending) in room.pendingChunks) reject(guest, pending.requestId, ProtocolErrorCode.NOT_AUTHORIZED)
+            room.pendingChunks.clear()
             broadcast(room, SessionEnded(sessionId))
             room.peers.forEach(::clearMembership)
         } else {
@@ -246,8 +274,75 @@ internal class RelayRegistry(private val config: RelayConfig) {
         send(peer, CommandAcknowledgement(room.session.id), id)
     }
 
+    private fun publishProject(peer: RelayPeer, room: Room, next: ProjectManifest, id: RequestId) {
+        if (!room.session.isHost(peer.participantId)) return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
+        if (next.revision.toLong() != room.manifest.revision.toLong() + 1) {
+            return reject(peer, id, ProtocolErrorCode.REVISION_CONFLICT)
+        }
+        val documents = next.entries.mapNotNull { it.documentId }.toSet()
+        val oldEntries = room.manifest.entries.associateBy { it.fileId }
+        if (next.entries.any {
+                val old = oldEntries[it.fileId]
+                old != null && (it.kind != old.kind || it.documentId != old.documentId)
+            }
+        ) return reject(peer, id, ProtocolErrorCode.INVALID_REQUEST)
+        // Keep both correlated and broadcast forms within the negotiated frame limit.
+        if (encode(ProjectManifestReply(room.session.id, next), id, room.version) == null ||
+            !broadcast(room, ProjectManifestChanged(room.session.id, next))
+        ) return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
+        room.manifest = next
+        val retired = room.snapshots.keys - documents
+        for (document in retired) retainedBytes -= room.snapshots.remove(document)!!.bytes
+        for (member in room.peers) member.subscriptions.removeAll(retired)
+        // Outstanding acknowledgement tickets remain valid after retirement.
+        for ((guest, pending) in room.pendingChunks) reject(guest, pending.requestId, ProtocolErrorCode.REVISION_CONFLICT)
+        room.pendingChunks.clear()
+        send(peer, CommandAcknowledgement(room.session.id), id)
+    }
+
+    private fun requestChunk(peer: RelayPeer, room: Room, message: GetProjectChunk, id: RequestId) {
+        val host = room.peers.firstOrNull { room.session.isHost(it.participantId) }
+        if (host == null || host == peer) return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
+        val key = message.chunk
+        if (key.revision != room.manifest.revision) return reject(peer, id, ProtocolErrorCode.REVISION_CONFLICT)
+        val entry = room.manifest.entries.firstOrNull { it.fileId == key.fileId }
+            ?: return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
+        if (key.offset >= entry.bytes) return reject(peer, id, ProtocolErrorCode.INVALID_REQUEST)
+        val previous = room.pendingChunks[peer]
+        if (previous != null && System.nanoTime() - previous.started < config.ioTimeout.inWholeNanoseconds) {
+            return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
+        }
+        val pending = PendingChunk(id, key, RequestId.generate().value.toString(),
+            minOf(ProjectLimits.CHUNK_BYTES, entry.bytes - key.offset))
+        if (!send(host, ProjectChunkDemand(message.sessionId, key, pending.ticket), null)) {
+            return reject(peer, id, ProtocolErrorCode.RESOURCE_LIMIT)
+        }
+        room.pendingChunks[peer] = pending
+    }
+
+    private fun supplyChunk(peer: RelayPeer, room: Room, message: SupplyProjectChunk, id: RequestId) {
+        if (!room.session.isHost(peer.participantId)) return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
+        val match = room.pendingChunks.entries.firstOrNull { it.value.ticket == message.ticket }
+        if (match != null) {
+            val (guest, pending) = match
+            room.pendingChunks.remove(guest)
+            val data = message.data
+            if (data == null || data.byteSize != pending.bytes ||
+                System.nanoTime() - pending.started >= config.ioTimeout.inWholeNanoseconds
+            ) {
+                reject(guest, pending.requestId, ProtocolErrorCode.INVALID_REQUEST)
+            } else if (!send(guest, ProjectChunkReply(message.sessionId, pending.key, data), pending.requestId)) {
+                reject(guest, pending.requestId, ProtocolErrorCode.RESOURCE_LIMIT)
+            }
+        }
+        send(peer, CommandAcknowledgement(message.sessionId), id)
+    }
+
     private fun publishSnapshot(peer: RelayPeer, room: Room, message: PublishDocumentSnapshot, id: RequestId) {
         if (!room.session.isHost(peer.participantId)) return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
+        if (room.manifest.revision > 0 && room.manifest.entries.none { it.documentId == message.documentId }) {
+            return reject(peer, id, ProtocolErrorCode.NOT_AUTHORIZED)
+        }
         val old = room.snapshots[message.documentId]
         if (room.version >= 3 && old?.revision != message.expectedRevision) {
             return reject(peer, id, ProtocolErrorCode.REVISION_CONFLICT)
@@ -267,7 +362,15 @@ internal class RelayRegistry(private val config: RelayConfig) {
 
     private fun subscribe(peer: RelayPeer, room: Room, message: DocumentSubscribe, id: RequestId) {
         val snapshot = room.snapshots[message.documentId]
-            ?: return reject(peer, id, ProtocolErrorCode.DOCUMENT_NOT_FOUND)
+        if (snapshot == null) {
+            if (!room.session.isHost(peer.participantId) &&
+                room.manifest.entries.any { it.documentId == message.documentId }
+            ) {
+                val host = room.peers.first { room.session.isHost(it.participantId) }
+                send(host, ProjectDocumentNeeded(message.sessionId, message.documentId), null)
+            }
+            return reject(peer, id, ProtocolErrorCode.DOCUMENT_NOT_FOUND)
+        }
         val reply = DocumentSnapshot(message.sessionId, message.documentId, snapshot.base,
             snapshot.baseRevision.takeIf { room.version >= 3 }, snapshot.updates)
         if (send(peer, reply, id)) {

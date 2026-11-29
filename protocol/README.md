@@ -111,3 +111,13 @@ Relay delivery of revision 7, with illustrative opaque bytes
 ```json
 {"version":3,"type":"sync_payload","requestId":"00000000-0000-0000-0000-000000000009","payload":{"sessionId":"00000000-0000-0000-0000-000000000006","documentId":"00000000-0000-0000-0000-000000000007","payload":"AAH/gA==","revision":7}}
 ```
+
+
+## Protocol v4 project sharing
+
+Version 4 adds project sharing to the version 3 document schema. The relay still negotiates versions 2, 3, and 4. Participants in a room use the same negotiated version.
+
+- `project_manifest_get` returns the current `project_manifest`. Only the room host can send `project_manifest_publish`, with a revision exactly one greater than the current revision. The relay broadcasts `project_manifest_changed`. The sorted manifest uses stable file and optional document IDs. Structural operations appear as additions, moves, and removals between revisions. Retired document IDs lose their relay histories and subscriptions.
+- `project_chunk_get` identifies a file, manifest revision, transfer, and aligned byte offset. The relay authorizes the request and issues a host-only `project_chunk_demand` with a ticket. The host's `project_chunk_supply` must match the expected byte count before the relay sends a correlated `project_chunk` reply. The recipient verifies the complete file's SHA-256. Chunks are at most 48 KiB before Base64 encoding. Each guest has at most one outstanding chunk. A manifest advance invalidates outstanding chunk requests.
+- `project_transfer_cancel` cancels a guest's outstanding request for the specified transfer ID. Late host replies are discarded. Outstanding requests are also rejected when the session ends. Room membership is bound to the connection.
+- `project_document_needed` asks the host to initialize an advertised text document when a guest subscribes before its genesis exists. The guest retries the existing `document_subscribe` request. Manifest publication and chunk routing leave Automerge payloads opaque to the relay.

@@ -46,7 +46,7 @@ class RelayIntegrationTest {
             val reply = socket.envelope()
             assertEquals(id, reply.requestId)
             val error = assertIs<ProtocolError>(reply.message)
-            assertEquals(listOf(2, 3), error.supportedVersions)
+            assertEquals(listOf(2, 3, 4), error.supportedVersions)
         }
     }
 

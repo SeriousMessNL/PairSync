@@ -1,6 +1,48 @@
 # Collaborative editing in RustRover
 
-The plugin shares an explicitly selected text file between existing project copies. Both copies must use the same case-sensitive, slash-separated path relative to the project directory. The local relay defaults to `ws://127.0.0.1:8080/ws`.
+## Share a project
+
+1. In the host’s existing project, open **View → Tool Windows → PairSync** and choose **Create session**. Enter optional project-relative files or directories in **Include paths**, separated with `;`. Leaving it empty selects eligible content under the current project root.
+2. Choose **Share project**, review the exact on-disk file list, and choose **Publish Manifest**. Copy the invitation for the guest.
+3. In the guest IDE, keep an existing project open to host the PairSync window. An unrelated project is sufficient. Join with the invitation and enter or choose a new or empty directory outside open IDE projects. Choose **Initialize workspace**. The destination's parent must exist.
+4. Select a source file in the manifest and choose **Open shared file**, or double-click it. Open more files the same way. PairSync subscribes when an available text file opens. The manifest shows each active file's synchronization status and revision. Binary and unsupported text formats transfer as bytes.
+5. To propagate a structural change, make it in the host project using RustRover, choose **Review and publish project changes**, and approve the preview. The guest chooses **Apply project changes** after reviewing the new manifest. Close the guest files being moved or removed and preserve any local edits before applying. Save files normally to compare the bytes on disk.
+6. Leave the session in the host window to end collaboration. The guest workspace stays on disk.
+
+PairSync opens individual files from the destination in the existing IDE window. Opening or importing the downloaded directory as a separate RustRover project is an explicit IDE action subject to normal project trust. The collaboration session belongs to the window where you joined it.
+
+### Project synchronization limits
+
+- Each manifest has at most 384 entries and 32 MiB of file data. Files larger than 4 MiB are omitted. Relative paths are limited to 180 UTF-16 code units and must use names safe on Windows. Collaborative text is restricted to recognized UTF-8 file types up to 96 KiB on disk at publication. The default relay retains 16 CRDT histories per room and the client attaches up to 16 documents at once.
+- The scan excludes hidden paths, repository metadata, common dependencies and build outputs, environment and credential filenames, and recognizable private-key markers. It applies common non-negated root `.gitignore` glob rules. It does not read nested ignore files, and the preview is where the host checks the sharing scope and sensitive material that appears under ordinary filenames.
+- Initial contents are the host’s saved bytes from the approved scan. Later shared text changes use Automerge. A guest can open a text document first and trigger host initialization. Hosting a file with a previously initialized history will prompt before replacing divergent local contents. Renames preserve document identity when the host VFS or filesystem can identify the move. External moves that cannot be identified appear as removal and creation.
+- A guest structural update can apply some safe entries before discovering a conflict. Applied entries are tracked for retry. An occupied destination, case-only rename, path swap, moved or deleted open file, modified deletion candidate, or nonempty removed directory can block the operation. Publish path swaps as separate structural changes. Binary content changes within an existing file ID are reflected in new downloads. Existing workspaces preserve their installed copy.
+- Transfers are cancellable and staged beside the destination. Each file is checked against its manifest SHA-256. The relay brokers one pending chunk per guest and keeps no file archive. The loopback relay is intended for local development.
+
+### Automated two-process project exercise
+
+Build the plugin, helper, and relay. Run the relay from a separate terminal with Java on PATH or `JAVA_HOME` set.
+
+```powershell
+.\\gradlew.bat :plugin:buildPlugin :plugin:sandboxExercise :relay-server:installDist
+.\\relay-server\\build\\install\\relay-server\\bin\\relay-server.bat
+```
+
+```powershell
+$run = Join-Path $env:TEMP ("PairSync-project-" + [guid]::NewGuid())
+powershell -NoProfile -ExecutionPolicy Bypass -File .\\plugin\\demo.ps1 A -SandboxRoot $run -ProjectExercise
+powershell -NoProfile -ExecutionPolicy Bypass -File .\\plugin\\demo.ps1 B -SandboxRoot $run -ProjectExercise
+Get-ChildItem $run -File
+foreach ($path in 'src/main.rs','src/renamed.rs','data.bin') {
+    Get-FileHash "$run/A/rust-project/$path", "$run/B/workspace/$path"
+}
+```
+
+Dismiss any IDE startup dialogs and leave the clipboard available until B joins. Look for `A-passed` and `B-passed`. The helper exercises project sharing, binary and text download, lazy replica creation, concurrent editing in different files and in the same file, history retention across close and rename, and session teardown. The Phase 5 single-file regression exercise is still available below.
+
+## Share selected files from existing copies
+
+The active-file controls also support explicitly selected text files between existing project copies. Both copies must use the same case-sensitive, slash-separated path relative to the project directory. The local relay defaults to `ws://127.0.0.1:8080/ws`.
 
 ## Windows demonstration
 
@@ -50,7 +92,7 @@ The Windows exercise passed on RustRover build 263.7307.313 with separate IDE pr
 
 ## Architecture and limits
 
-- The project service owns the socket, invitation, participant model and a single selected file. Session and view jobs follow the IntelliJ service coroutine scope. Switching the shared file or closing its last editor removes its binding and unsubscribes. Reopening the tracked file subscribes to retained history. The room retains documents until it ends.
+- The project service owns the socket, invitation, participant model and per-document attachment jobs. Session and view jobs follow the IntelliJ service coroutine scope. Closing the last editor for a file removes its binding and unsubscribes it. Reopening the tracked file subscribes to retained history. The room retains documents until it ends.
 - File selection resolves real paths and requires an existing regular file beneath the real project root. Both participants derive the document UUID from the same UTF-8 relative path. This lets a guest explicitly select a file without an extra discovery protocol or a network-supplied filesystem path.
 - The host first subscribes. Only a missing document permits initialization, and the relay enforces single genesis. Editing continues locally during loading. The initial comparison uses the current document, including unsaved text, and rechecks it after a confirmation dialog.
 - The binding attaches one listener to the platform Document shared by all editor splits. It keeps an Automerge fork of the displayed history. Every local event checks the old range and resulting text, splices the displayed fork at UTF-16 offsets, then merges that exact binary change into the network replica's outbox. A queued repaint cannot redirect an edit to a different character.
@@ -67,4 +109,3 @@ The Windows exercise passed on RustRover build 263.7307.313 with separate IDE pr
 ```
 
 The IntelliJ test binds real IDE documents to two WebSocket clients and a loopback relay. It deliberately keeps an old view displayed while editing it after remote delivery. The optional exercise tests the packaged classloader and independent running IDEs. The Phase 4 suites cover protocol handling, CRDT history, limits, recovery and late subscribers. [CRDT design and limits](../sync-crdt/README.md) · [IntelliJ document API](https://plugins.jetbrains.com/docs/intellij/documents.html) · [IntelliJ threading model](https://plugins.jetbrains.com/docs/intellij/threading-model.html)
-

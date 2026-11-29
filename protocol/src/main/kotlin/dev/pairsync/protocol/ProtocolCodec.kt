@@ -115,5 +115,6 @@ object ProtocolCodec {
         ProtocolDecodeException(ProtocolErrorCode.UNSUPPORTED_VERSION, requestId, "Unsupported protocol version")
 
     private fun supportsEnvelope(version: Int, type: String): Boolean =
-        version in ProtocolVersion.supportedVersions || (version == ProtocolVersion.BOOTSTRAP && type in bootstrapTypes)
+        (version in ProtocolVersion.supportedVersions && (!type.startsWith("project_") || version >= 4)) ||
+            (version == ProtocolVersion.BOOTSTRAP && type in bootstrapTypes)
 }

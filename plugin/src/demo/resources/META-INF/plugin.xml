@@ -7,5 +7,6 @@
     <depends>com.intellij.modules.platform</depends>
     <extensions defaultExtensionNs="com.intellij">
         <postStartupActivity implementation="dev.pairsync.plugin.SandboxExercise"/>
+        <postStartupActivity implementation="dev.pairsync.plugin.SandboxExerciseProject"/>
     </extensions>
 </idea-plugin>

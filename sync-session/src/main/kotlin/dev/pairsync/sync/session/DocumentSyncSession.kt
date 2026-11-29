@@ -32,8 +32,8 @@ class DocumentSyncSession(
     private val onEvent: suspend (ProtocolEnvelope) -> Unit = {},
 ) {
     init {
-        require((connection.state.value as? TransportState.Connected)?.version == 3) {
-            "Document synchronization requires a negotiated v3 connection"
+        require(((connection.state.value as? TransportState.Connected)?.version ?: 0) >= 3) {
+            "Document synchronization requires a negotiated v3 or newer connection"
         }
     }
 

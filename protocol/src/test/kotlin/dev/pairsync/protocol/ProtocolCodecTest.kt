@@ -209,7 +209,8 @@ class ProtocolCodecTest {
         assertEquals(2, ProtocolVersion.negotiate(listOf(9, 2, 1)))
         assertEquals(2, ProtocolVersion.negotiate(listOf(1, 2, 9)))
         assertEquals(3, ProtocolVersion.negotiate(listOf(1, 2, 3)))
-        assertNull(ProtocolVersion.negotiate(listOf(1, 4)))
+        assertEquals(4, ProtocolVersion.negotiate(listOf(1, 3, 4)))
+        assertNull(ProtocolVersion.negotiate(listOf(1, 5)))
         assertNull(ProtocolVersion.negotiate(emptyList()))
         val futureOnly = correlated(ClientHandshake(listOf(9), identity))
         assertEquals(futureOnly, roundTrip(futureOnly))
@@ -249,7 +250,7 @@ class ProtocolCodecTest {
     @Test
     fun unsupportedVersionsHaveTheirOwnErrorAndKeepValidCorrelation() {
         assertDecodeError(frame("ping", version = "1"), ProtocolErrorCode.UNSUPPORTED_VERSION)
-        assertDecodeError(frame("new_type", version = "4"), ProtocolErrorCode.UNSUPPORTED_VERSION)
+        assertDecodeError(frame("new_type", version = "5"), ProtocolErrorCode.UNSUPPORTED_VERSION)
         assertDecodeError(frame("server_handshake", """{"selectedVersion":1}"""), ProtocolErrorCode.UNSUPPORTED_VERSION)
         assertFailsWith<IllegalArgumentException> { ProtocolCodec.encode(ProtocolEnvelope(Ping, requestId, 1)) }
         assertFailsWith<IllegalArgumentException> { ProtocolCodec.encode(correlated(ServerHandshake(1))) }
@@ -413,7 +414,7 @@ class ProtocolCodecTest {
     private fun frame(
         type: String,
         payload: String = "{}",
-        version: String = if (type == "client_handshake" || type == "server_handshake") "1" else "3",
+        version: String = if (type == "client_handshake" || type == "server_handshake") "1" else ProtocolVersion.CURRENT.toString(),
         request: String? = "\"${requestId.value}\"",
     ): String {
         val correlation = request?.let { ""","requestId":$it""" }.orEmpty()

@@ -1,10 +1,12 @@
 param(
     [Parameter(Mandatory)][ValidateSet('A','B')][string] $Instance,
     [switch] $Exercise,
+    [switch] $ProjectExercise,
     [string] $IdeHome = "$env:LOCALAPPDATA\Programs\RustRover",
     [string] $SandboxRoot = "$env:TEMP\PairSync-demo"
 )
 $ErrorActionPreference = 'Stop'
+if ($Exercise -and $ProjectExercise) { throw 'Choose one exercise mode.' }
 $root = [IO.Path]::GetFullPath((Join-Path $SandboxRoot $Instance))
 $project = Join-Path $root 'rust-project'
 $info = Get-Content -Raw -LiteralPath (Join-Path $IdeHome 'product-info.json') | ConvertFrom-Json
@@ -20,11 +22,16 @@ Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $root 'plugins')
 [IO.File]::WriteAllText((Join-Path $project 'src/main.rs'), "fn main() {`n    let value = 1;`n    println!(`"{value}`");`n}`n")
 $options = Join-Path $root 'demo.vmoptions'
 $lines = @(Get-Content -LiteralPath (Join-Path $IdeHome 'bin/rustrover64.exe.vmoptions'))
-if ($Exercise) {
+if ($ProjectExercise -and $Instance -eq 'A') {
+    [IO.File]::WriteAllText((Join-Path $project 'src/second.rs'), "pub const EXAMPLE: u32 = 10;`n")
+    [IO.File]::WriteAllBytes((Join-Path $project 'data.bin'), [byte[]](0..255))
+}
+if ($Exercise -or $ProjectExercise) {
     $helper = Join-Path $PSScriptRoot 'build/libs/sandbox-exercise.jar'
     $dest = [IO.Directory]::CreateDirectory((Join-Path $root 'plugins/exercise/lib'))
     Copy-Item -LiteralPath $helper -Destination $dest.FullName
-    $lines += "-Dpairsync.exercise=$Instance"
+    if ($ProjectExercise) { $lines += "-Dpairsync.projectExercise=$Instance" }
+    else { $lines += "-Dpairsync.exercise=$Instance" }
 }
 foreach ($sub in 'config','system','plugins','log') {
     $lines += "-Didea.$sub.path=$(Join-Path $root $sub)"
@@ -38,4 +45,3 @@ try {
 } finally {
     $env:RUSTROVER_VM_OPTIONS = $previous
 }
-
